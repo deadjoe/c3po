@@ -37,6 +37,24 @@ def run(cmd, timeout=120, env=None):
     return proc
 
 
+def run_raw(cmd, timeout=120, env=None):
+    """Run a command and return the CompletedProcess whatever the exit code.
+
+    `run` asserts a zero exit, which is right for almost every test but wrong
+    for the ones that check an engine *fails* - and for comparing the exit
+    codes of two engines, where a non zero code is the thing under test.
+
+    Args:
+        cmd: argv to run
+        timeout: seconds to wait
+        env: environment override
+
+    Returns:
+        subprocess.CompletedProcess
+    """
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
+
+
 def convert(text, out_path, extra=(), engine="python", timeout=120):
     """Convert `text` through c3po.py and return the output bytes."""
     src = out_path + ".in"
@@ -1025,3 +1043,140 @@ class TestLargeFileVerification:
         text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
         assert proc.returncode == 0, text
         assert "Content validation passed" in text
+
+
+# --------------------------------------------------------------------------
+# The two engines must reach the same verification verdict
+# --------------------------------------------------------------------------
+
+class TestVerificationVerdictAgreement:
+    """Identical bytes must mean an identical exit code.
+
+    PERFORMANCE.md claims the engines produce no output differences. That is
+    true of the bytes, but for a long time it was false of the *exit code*:
+    the native verifier relaxed its length threshold when the converter
+    reported removing a lot, counted paragraphs over `\\n\\n` blocks, and gated
+    on paragraph retention; the Python verifier did none of those things.
+    Measured over 20 edge case documents, four exited 1 under Python and 0
+    under native on byte identical output.
+    """
+
+    CASES = {
+        "empty.txt": b"",
+        "one_nl.txt": b"\n",
+        "two_nl.txt": b"\n\n",
+        "many_blank.txt": b"\n" * 100000 + b"end\n",
+        "menu_banner.txt": b"a\n*** banner ***\nb\n\nafter\n",
+        "nul_bytes.txt": b"a\x00b\n\n\x00\x00\n\nc\x00\n",
+        "only_dashes.txt": b"---------------\n\nx\n",
+        "tab_indent.txt": b"\t[sec]\n\tkey=val\n\nnext\n",
+        "crlf.txt": b"line1\r\n\r\nline2\r\n\r\n[mysqld]\r\nbasedir=X\r\n\r\nend\r\n",
+        "bom.txt": b"\xef\xbb\xbfhello\n\n[sec]\n\nworld\n",
+        "invalid_utf8.txt": b"caf\xe9\n\n\xff\xfe\xfd\n\n[mysqld]\n\nok\n",
+    }
+
+    @pytest.mark.parametrize("name", sorted(CASES))
+    def test_both_engines_agree_on_the_exit_code(self, tmp_path, name):
+        src = tmp_path / name
+        src.write_bytes(self.CASES[name])
+        out_n = tmp_path / "n.txt"
+        out_p = tmp_path / "p.txt"
+        rc_native = run_raw([NATIVE, str(src), str(out_n)], timeout=300).returncode
+        rc_python = run_raw([python_bin(), C3PO, str(src), str(out_p),
+                             "--engine=python"], timeout=300).returncode
+        assert rc_native == rc_python, (
+            f"{name}: native exited {rc_native}, python exited {rc_python}")
+        # and the bytes still have to match
+        assert out_n.read_bytes() == out_p.read_bytes(), name
+
+    def test_an_empty_input_is_not_reported_as_corruption(self, tmp_path):
+        """An empty file converts trivially correctly, so it must not fail."""
+        src = tmp_path / "empty.info"
+        src.write_bytes(b"")
+        out = tmp_path / "empty.txt"
+        proc = run([python_bin(), C3PO, str(src), str(out), "--engine=python"],
+                   timeout=120)
+        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "Content validation passed" in text
+
+    def test_a_whitespace_only_input_is_not_reported_as_corruption(self, tmp_path):
+        src = tmp_path / "ws.info"
+        src.write_bytes(b"\n\n  \n\t\n")
+        out = tmp_path / "ws.txt"
+        proc = run([python_bin(), C3PO, str(src), str(out), "--engine=python"],
+                   timeout=120)
+        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+
+    def test_collapsing_blank_lines_is_not_reported_as_lost_content(self, tmp_path):
+        """The `empty_lines` rule deletes blank paragraphs on purpose."""
+        src = tmp_path / "blanks.info"
+        src.write_bytes(b"\n" * 50000 + b"end\n")
+        out = tmp_path / "blanks.txt"
+        proc = run([python_bin(), C3PO, str(src), str(out), "--engine=python"],
+                   timeout=300)
+        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "Content validation passed" in text
+
+    def test_a_document_that_is_mostly_banners_passes(self, tmp_path):
+        """Removing more than 30% is the converter's job, not a defect.
+
+        Banners interleaved with real paragraphs: the rules delete the banners
+        and keep the rest, so the length ratio lands well below the strict 0.6
+        and the relaxed 0.05 threshold is what saves it.
+        """
+        src = tmp_path / "menu.info"
+        src.write_bytes(b"".join(
+            b"*** banner %d ***\n\nreal paragraph number %d keeps words\n\n"
+            % (i, i)
+            for i in range(500)))
+        out = tmp_path / "menu.txt"
+        proc = run([python_bin(), C3PO, str(src), str(out), "--engine=python"],
+                   timeout=300)
+        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "Content validation passed" in text
+
+    def test_a_fully_gutted_document_fails_in_both_engines(self, tmp_path):
+        """An empty output really is worth reporting - consistently.
+
+        Every paragraph is a banner line, so the rules delete the whole
+        document. Both engines must say so; this pins that they still agree
+        after the threshold was relaxed, rather than one of them going quiet.
+        """
+        src = tmp_path / "all_banner.info"
+        src.write_bytes(b"".join(b"*** banner %d ***\n\n" % i for i in range(500)))
+        out_n = tmp_path / "n.txt"
+        out_p = tmp_path / "p.txt"
+        rc_native = run_raw([NATIVE, str(src), str(out_n)], timeout=300).returncode
+        rc_python = run_raw([python_bin(), C3PO, str(src), str(out_p),
+                             "--engine=python"], timeout=300).returncode
+        assert rc_native == rc_python == 1
+        # Both engines leave the same two byte residue: the newline of the last
+        # removed banner. The point of this test is that they agree, not that
+        # the residue is zero.
+        assert out_n.read_bytes() == out_p.read_bytes()
+
+    def test_paragraphs_are_split_on_a_literal_blank_line(self):
+        """The verifier must use the same decomposition as the converter.
+
+        `\\n\\s*\\n` let a run of newlines count as one separator, so a
+        newline-only document looked tiny to the verifier and huge to the
+        converter.
+        """
+        sys.path.insert(0, REPO)
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("c3po_verdict", C3PO)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        validator = module.ContentValidator(module.ConfigManager(),
+                                            module.LogManager())
+        # "a\n \nb" is NOT two paragraphs: the middle line is not blank.
+        assert validator.count_content_paragraphs("a\n \nb") == 1
+        assert validator.count_content_paragraphs("a\n\nb") == 2
+        assert validator.count_content_paragraphs("a\n\n \n\nb") == 2
+        assert validator.count_content_paragraphs("") == 0
+        assert validator.count_content_paragraphs("\n\n\n") == 0

@@ -66,6 +66,11 @@ impl VerifyReport {
 }
 
 /// Count `\n\n` delimited blocks the same way `str.split("\n\n")` does.
+///
+/// Kept for the tests: `count_content_paragraphs` is what the verifier uses,
+/// and the test below pins that the content count is never larger than the
+/// total. Nothing in the shipped path calls this.
+#[cfg(test)]
 fn count_paragraphs(text: &[u8]) -> u64 {
     let mut count = 1u64;
     let mut i = 0usize;
@@ -76,6 +81,39 @@ fn count_paragraphs(text: &[u8]) -> u64 {
         } else {
             i += 1;
         }
+    }
+    count
+}
+
+/// Count `\n\n` delimited blocks that carry at least one non whitespace byte.
+///
+/// The `empty_lines` rule exists to delete runs of blank lines, so counting
+/// blank blocks as retained content made this metric disagree with the rule it
+/// is checking. On `many_blank.txt` (100,000 newlines, 6 bytes out) the whole
+/// document count went 50,001 -> 2 and failed the `paragraph_ratio >= 0.5`
+/// gate, while the Python verifier - which split on `\n\s*\n` and did not gate
+/// on paragraphs at all - passed the identical bytes. Counting content blocks
+/// gives 1 -> 1 in both engines.
+///
+/// On mysql-9.2.info the two definitions agree exactly (125,570 in, 125,569
+/// out), so this only changes degenerate inputs, which is the point.
+fn count_content_paragraphs(text: &[u8]) -> u64 {
+    let mut count = 0u64;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 1 < text.len() {
+        if text[i] == b'\n' && text[i + 1] == b'\n' {
+            if !text[start..i].iter().all(|&b| WS[b as usize]) {
+                count += 1;
+            }
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if !text[start..].iter().all(|&b| WS[b as usize]) {
+        count += 1;
     }
     count
 }
@@ -168,13 +206,24 @@ fn jaccard(a: &[&[u8]], b: &[&[u8]]) -> f64 {
 }
 
 pub fn verify(original: &[u8], processed: &[u8], opts: &VerifyOptions) -> VerifyReport {
-    let paragraphs_in = count_paragraphs(original);
-    let paragraphs_out = count_paragraphs(processed);
-    let paragraph_ratio = paragraphs_out as f64 / (paragraphs_in.max(1)) as f64;
+    let paragraphs_in = count_content_paragraphs(original);
+    let paragraphs_out = count_content_paragraphs(processed);
+    // An input with nothing in it preserves everything it has. Dividing by
+    // `max(1, 0)` used to report a ratio of 0.00 and fail the gate, so an empty
+    // or whitespace only file - a trivially correct conversion - always exited 1.
+    let paragraph_ratio = if paragraphs_in == 0 {
+        1.0
+    } else {
+        paragraphs_out as f64 / paragraphs_in as f64
+    };
 
     let orig_len = non_whitespace_len(original);
     let proc_len = non_whitespace_len(processed);
-    let length_ratio = proc_len as f64 / (orig_len.max(1)) as f64;
+    let length_ratio = if orig_len == 0 {
+        1.0
+    } else {
+        proc_len as f64 / orig_len as f64
+    };
 
     let mut orig_keywords: Vec<&[u8]> = Vec::new();
     let mut proc_keywords: Vec<&[u8]> = Vec::new();
@@ -292,5 +341,86 @@ pub fn verify(original: &[u8], processed: &[u8], opts: &VerifyOptions) -> Verify
         sampled_similarity,
         paragraphs_in,
         paragraphs_out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two paragraph counters must agree on any document that has no blank
+    /// paragraphs, and must differ only by the blank ones otherwise.
+    #[test]
+    fn content_paragraphs_are_a_subset_of_all_paragraphs() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\n\n",
+            b"a",
+            b"a\n\nb",
+            b"a\n\n\n\nb",
+            b"\n\n\n\n\n",
+            b"a\n\n\nb\n\n \n\nc\n\n",
+        ];
+        for case in cases {
+            let all = count_paragraphs(case);
+            let content = count_content_paragraphs(case);
+            assert!(content <= all, "{case:?}: content {content} > all {all}");
+        }
+    }
+
+    /// A run of newlines carries no content, so it must not count.
+    #[test]
+    fn a_document_of_only_newlines_has_no_content_paragraphs() {
+        assert_eq!(count_content_paragraphs(b""), 0);
+        assert_eq!(count_content_paragraphs(b"\n"), 0);
+        assert_eq!(count_content_paragraphs(b"\n\n\n\n"), 0);
+        assert_eq!(count_paragraphs(b"\n\n\n\n"), 3);
+    }
+
+    /// Regression test for the engine divergence on `many_blank.txt`.
+    ///
+    /// 100,000 newlines plus `end`. The old counter saw 50,001 paragraphs in
+    /// and 2 out, a ratio of 0.00004, and failed the `paragraph_ratio >= 0.5`
+    /// gate - while the Python engine passed the same bytes. Counting content
+    /// paragraphs gives 1 -> 1.
+    #[test]
+    fn a_blank_line_run_does_not_destroy_the_paragraph_ratio() {
+        let original = vec![b'\n'; 100_000];
+        let mut original = original;
+        original.extend_from_slice(b"end\n");
+        let processed = b"\n\nend\n".to_vec();
+
+        let report = verify(&original, &processed, &VerifyOptions::default());
+        assert_eq!(report.paragraphs_in, 1, "only `end` carries content");
+        assert_eq!(report.paragraphs_out, 1);
+        assert!(
+            report.paragraph_ratio >= 0.5,
+            "ratio was {:.6}",
+            report.paragraph_ratio
+        );
+    }
+
+    /// The relaxed length threshold must mirror the Python constant.
+    #[test]
+    fn the_length_threshold_relaxes_when_the_converter_removed_a_lot() {
+        // A document that is mostly menu blocks: 26 bytes in, 11 out.
+        let original = b"a\n*** banner ***\nb\n\nafter\n".to_vec();
+        let processed = b"a\nb\n\nafter\n".to_vec();
+        let removed = (original.len() - processed.len()) as f64 / original.len() as f64;
+
+        let strict = verify(&original, &processed, &VerifyOptions::default());
+        assert!(!strict.passed, "0.42 length ratio fails the 0.6 gate");
+
+        let relaxed = verify(
+            &original,
+            &processed,
+            &VerifyOptions {
+                removed_ratio: removed,
+                ..VerifyOptions::default()
+            },
+        );
+        assert!(removed > 0.3);
+        assert!(relaxed.passed, "0.42 passes the relaxed 0.05 gate");
     }
 }

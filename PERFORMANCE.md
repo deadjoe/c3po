@@ -387,6 +387,54 @@ The equality is pinned by tests so it cannot change silently:
 `TestPythonEngineEquivalence`, which runs 29 corpus inputs x 8 rule specs x
 2 blank line modes against the oracle and the same corpus through both engines.
 
+### 4b. Byte identity did not extend to the exit code
+
+Byte identity is necessary but not sufficient. Both engines also run a content
+integrity check and exit 1 when it fails, and for a long time the two checks
+disagreed. Twenty edge case documents were run through both engines and
+compared on the exit code:
+
+| input | bytes | native | python (before) |
+|---|---|---:|---:|
+| `menu_banner.txt` (26 -> 11 B) | identical | 0 | **1** |
+| `nul_bytes.txt` | identical | 0 | **1** |
+| `only_dashes.txt` | identical | 0 | **1** |
+| `tab_indent.txt` | identical | 0 | **1** |
+| `many_blank.txt` (100,004 B) | identical | **1** | 0 |
+| `empty.txt`, `one_nl.txt`, `two_nl.txt` | identical | **1** | **1** |
+
+Four causes, all in the verifier:
+
+1. **The length threshold was not symmetric.** The native verifier relaxes it
+   from 0.6 to 0.05 when the converter reports removing more than 30% of the
+   document, because a manual that is mostly menu blocks legitimately loses
+   most of its bytes. The Python verifier had a hard 0.6. `ContentValidator`
+   now has the same constants (`REMOVED_RATIO_RELAXATION`,
+   `LENGTH_RATIO_STRICT`, `LENGTH_RATIO_RELAXED`) and `Converter.convert` passes
+   `removed_ratio`.
+2. **Paragraphs were counted over different separators.** Python split on
+   `\n\s*\n`, where `\s*` swallows a whole run of newlines as one separator;
+   native split on `\n\n`. On `many_blank.txt` that is the difference between a
+   handful of paragraphs and 50,001. Both now use `\n\n`.
+3. **Blank paragraphs counted as retained content.** The `empty_lines` rule
+   exists to delete runs of blank lines, so counting them made the metric
+   contradict the rule. Both engines now count paragraphs that carry at least
+   one non whitespace byte. On `mysql-9.2.info` the two definitions agree
+   exactly (125,570 in, 125,569 out, ratio 1.0000 either way), so this only
+   changes degenerate inputs.
+4. **An empty input was reported as corruption.** `x / max(1, 0)` is 0, so an
+   empty or whitespace only file - a trivially correct conversion - scored 0.00
+   on both ratios and exited 1 in *both* engines. Both now report 1.0 when
+   there is nothing to retain.
+
+After the fix all 20 documents x 4 rule specs = 80 runs agree on the exit code
+and on the bytes. `TestVerificationVerdictAgreement` (17 tests) pins it, and 8
+of those tests fail against the pre-fix code.
+
+The converted bytes on `mysql-9.2.info` are unchanged by all of this; the
+integrity score moved from 84.37% to 83.94% because the paragraph count now
+excludes blank paragraphs.
+
 ---
 
 ## 4a. `menu_items` was measured, and it is mostly collateral damage

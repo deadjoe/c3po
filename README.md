@@ -190,6 +190,10 @@ python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
 python3 tools/check_edge_cases.py                        # empty/CRLF/UTF-8/oversized
 ```
 
+The `cargo test` command above builds the release binary, and the Python
+suite uses it when present; if it has not been built, the tests that need
+it are skipped rather than failed, and everything else still runs.
+
 The fuzzer compares the native engine *and* `c3po.py --engine=python` against
 `tools/oracle.py`, an independent byte level specification, over 9 rule sets x
 2 blank line modes x 7 worker counts. Latest campaign: 472,500 comparisons, no

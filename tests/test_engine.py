@@ -1082,6 +1082,7 @@ class TestVerificationVerdictAgreement:
         "invalid_utf8.txt": b"caf\xe9\n\n\xff\xfe\xfd\n\n[mysqld]\n\nok\n",
     }
 
+    @needs_native
     @pytest.mark.parametrize("name", sorted(CASES))
     def test_both_engines_agree_on_the_exit_code(self, tmp_path, name):
         src = tmp_path / name
@@ -1146,6 +1147,7 @@ class TestVerificationVerdictAgreement:
         assert proc.returncode == 0, text
         assert "Content validation passed" in text
 
+    @needs_native
     def test_a_fully_gutted_document_fails_in_both_engines(self, tmp_path):
         """An empty output really is worth reporting - consistently.
 
@@ -1219,6 +1221,8 @@ class TestCliValidation:
 
     @pytest.mark.parametrize("good", ["auto", "native", "python"])
     def test_the_three_engine_values_are_accepted(self, tmp_path, good):
+        if good == "native" and not os.path.exists(NATIVE):
+            pytest.skip("native engine not built")
         src = self._doc(tmp_path)
         proc = run([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
                     f"--engine={good}"], timeout=120)
@@ -1247,6 +1251,7 @@ class TestCliValidation:
         assert proc.returncode == 2
         assert b"'drop', 'keep' or 'keep-blank'" in proc.stderr
 
+    @needs_native
     def test_both_engines_use_the_same_blank_lines_wording(self, tmp_path):
         src = self._doc(tmp_path)
         py = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "p.txt"),
@@ -1302,6 +1307,7 @@ class TestCliValidation:
         assert proc.returncode == 0
         assert (tmp_path / "o.txt").read_bytes() == b"a\n\nsec\n\nb\n"
 
+    @needs_native
     def test_a_pinned_native_binary_is_used(self, tmp_path):
         env = dict(os.environ, C3PO_NATIVE=NATIVE)
         src = self._doc(tmp_path)

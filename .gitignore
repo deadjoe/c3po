@@ -32,6 +32,7 @@ Thumbs.db
 *.txt
 *.info
 !requirements.txt
+!requirements-dev.txt
 
 # Rust build output (native engine)
 native/target/

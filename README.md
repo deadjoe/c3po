@@ -183,6 +183,7 @@ described three differences as accepted, and they were defects.
 
 ```bash
 cargo test --release --manifest-path native/Cargo.toml   # engine unit tests
+pip install -r requirements-dev.txt                      # pytest, dev only
 python -m pytest tests -q                                # CLI, rules, defects
 python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
         --workers 1,2,3,5,7,11,16                        # differential fuzzing

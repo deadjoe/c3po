@@ -1,0 +1,3 @@
+# Test-only dependencies. The CLI itself needs nothing beyond requirements.txt
+# (tqdm in there is optional). The suite is developed against pytest 9.2.
+pytest>=9.2

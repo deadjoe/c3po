@@ -1288,42 +1288,7 @@ class ContentValidator:
                 samples[f'probe_{i}'] = content[start:start + sample_size]
         
         return samples
-    
-    # Change original public method to private method
-    def _simple_validate_content(self, original, processed, removed_hashes=None):
-        """Simplified content validation function (internal use)
-        
-        Args:
-            original: original content
-            processed: processed content
-            removed_hashes: hash value dictionary of removed content (optional)
-        
-        Returns:
-            tuple: (validation result boolean, detailed report)
-        """
-        # For large files, only use samples for validation
-        if len(original) > 1024 * 1024 or len(processed) > 1024 * 1024:
-            self.log.info("Large file detected, using sampling validation method")
-            # Take 100KB from the beginning and end of the file for validation
-            sample_size = self.config.get_config('validation_sample_size', 100 * 1024)
-            orig_start = original[:sample_size]
-            orig_end = original[-sample_size:] if len(original) > sample_size else ""
-            proc_start = processed[:sample_size]
-            proc_end = processed[-sample_size:] if len(processed) > sample_size else ""
-            
-            # Merge samples
-            original_sample = orig_start + orig_end
-            processed_sample = proc_start + proc_end
-            
-            self.log.debug(f"Original content sample size: {len(original_sample)}, processed content sample size: {len(processed_sample)}")
-            
-            # Use samples for validation
-            return self._validate_content_sample(original_sample, processed_sample)
-        else:
-            self.log.info("File is small, performing complete validation")
-            # Small files are validated directly
-            return self._validate_content_sample(original, processed)
-    
+
     def _validate_content_sample(self, original, processed, removed_ratio=0.0):
         """Validate content samples (internal use)
         

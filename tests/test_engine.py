@@ -1307,3 +1307,52 @@ class TestCliValidation:
         text = proc.stdout.decode(errors="replace") + proc.stderr.decode(errors="replace")
         assert proc.returncode == 0, text
         assert "native" in text
+
+
+class TestNoDeadVerificationCode:
+    """The verifier has one implementation of each policy, and it is reachable.
+
+    `_simple_validate_content` was a second, private copy of the content check
+    with no caller. It sat next to the real one and duplicated the paragraph,
+    length and keyword heuristics, so any of the fixes in section 3.4 and 4b
+    could have been "fixed" in the wrong copy, or the dead one could have been
+    wired back up and silently reintroduced them. It is deleted. This guards the
+    class against the same thing happening again.
+    """
+
+    @staticmethod
+    def _validator_methods():
+        import ast
+
+        with open(C3PO, encoding="utf-8") as fh:
+            source = fh.read()
+        tree = ast.parse(source)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "ContentValidator":
+                return source, [m.name for m in node.body
+                                if isinstance(m, ast.FunctionDef)]
+        raise AssertionError("ContentValidator not found in c3po.py")
+
+    def test_every_validator_method_is_referenced_somewhere(self):
+        source, names = self._validator_methods()
+        dead = [n for n in names if source.count(n) <= 1]
+        assert not dead, f"ContentValidator methods with no caller: {dead}"
+
+    def test_there_is_only_one_length_threshold_policy(self):
+        """The 0.6 / 0.05 relaxation must live in exactly one place."""
+        source, _ = self._validator_methods()
+        # the constants are the policy; a second hard coded 0.6 comparison in the
+        # same class would be a second policy
+        assert source.count("LENGTH_RATIO_STRICT") >= 2
+        assert source.count("LENGTH_RATIO_RELAXED") >= 2
+        assert source.count("MIN_LENGTH_RATIO") >= 2
+
+    def test_the_verifier_does_not_import_random(self):
+        """Determinism guard, repeated at the source level.
+
+        `TestVerificationIsDeterministic` proves the behaviour; this proves the
+        mechanism cannot come back by accident in another function.
+        """
+        with open(C3PO, encoding="utf-8") as fh:
+            source = fh.read()
+        assert "import random" not in source

@@ -183,6 +183,7 @@ cargo test --release --manifest-path native/Cargo.toml   # engine unit tests
 python -m pytest tests -q                                # CLI, rules, defects
 python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
         --workers 1,2,3,5,7,11,16                        # differential fuzzing
+python3 tools/check_edge_cases.py                        # empty/CRLF/UTF-8/oversized
 ```
 
 The fuzzer compares the native engine *and* `c3po.py --engine=python` against
@@ -191,6 +192,13 @@ The fuzzer compares the native engine *and* `c3po.py --engine=python` against
 mismatch. The Python path used to be excluded from that comparison, which is how
 its three divergences shipped; `--script` / `--python` / `--engines` select the
 candidates.
+
+`tools/check_edge_cases.py` covers the inputs a random generator will not
+produce on its own - an empty file, a file of nothing but newlines, CRLF and
+mixed line endings, a BOM, invalid UTF-8, a lone surrogate, NUL bytes, a 5 MB
+single line - and checks the output bytes *and* the **exit code** of both
+engines. Byte identity alone was not enough: the two engines once disagreed
+about the exit code on identical output. See PERFORMANCE.md sections 4b and 5a.
 
 ## Contributing
 

@@ -3,8 +3,8 @@
 //! The flag surface is a superset of the Python CLI so it can be used as a
 //! drop-in replacement: `c3po.py` shells out to this binary when it is present.
 
-use c3po_native::engine::{Engine, Rules, Stats, detect_workers};
-use c3po_native::verify::{VerifyOptions, verify};
+use c3po_native::engine::{detect_workers, Engine, Rules, Stats};
+use c3po_native::verify::{verify, VerifyOptions};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -72,7 +72,9 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         match key.as_str() {
             "--no-verify" => args.verify = false,
             "--workers" => {
-                let v = value.or_else(|| it.next()).ok_or("--workers needs a value")?;
+                let v = value
+                    .or_else(|| it.next())
+                    .ok_or("--workers needs a value")?;
                 args.workers = v.parse().map_err(|_| "invalid --workers value")?;
             }
             "--rules" => {
@@ -83,7 +85,12 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 args.stats_json = Some(PathBuf::from(value.ok_or("--stats-json needs a value")?));
             }
             "--bench" => {
-                args.bench = Some(value.ok_or("--bench needs a value")?.parse().map_err(|_| "invalid --bench value")?);
+                args.bench = Some(
+                    value
+                        .ok_or("--bench needs a value")?
+                        .parse()
+                        .map_err(|_| "invalid --bench value")?,
+                );
             }
             "--log" => args.log_level = value.ok_or("--log needs a value")?,
             "--blank-lines" => {
@@ -238,7 +245,14 @@ fn main() -> ExitCode {
         };
         let report = verify(&original, &processed, &options);
         if verbose {
-            println!("{} ", if report.passed { "verification passed" } else { "verification FAILED" });
+            println!(
+                "{} ",
+                if report.passed {
+                    "verification passed"
+                } else {
+                    "verification FAILED"
+                }
+            );
             println!("{}", report.render());
         }
         if !report.passed {
@@ -249,7 +263,13 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn bench(engine: &Engine, input: &std::path::Path, _output: &std::path::Path, seconds: f64, verbose: bool) -> ExitCode {
+fn bench(
+    engine: &Engine,
+    input: &std::path::Path,
+    _output: &std::path::Path,
+    seconds: f64,
+    verbose: bool,
+) -> ExitCode {
     let data = match std::fs::read(input) {
         Ok(d) => d,
         Err(err) => {
@@ -288,7 +308,10 @@ fn bench(engine: &Engine, input: &std::path::Path, _output: &std::path::Path, se
             data.len()
         );
     } else {
-        println!("{avg:.6}\t{best:.6}\t{mbs:.2}\t{}\t{iterations}", data.len());
+        println!(
+            "{avg:.6}\t{best:.6}\t{mbs:.2}\t{}\t{iterations}",
+            data.len()
+        );
     }
     ExitCode::SUCCESS
 }

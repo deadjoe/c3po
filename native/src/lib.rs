@@ -18,4 +18,4 @@ pub mod engine;
 pub mod verify;
 
 pub use engine::{Engine, Rules, Stats};
-pub use verify::{VerifyReport, VerifyOptions, verify};
+pub use verify::{verify, VerifyOptions, VerifyReport};

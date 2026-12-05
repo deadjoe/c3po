@@ -223,6 +223,7 @@ struct Scratch {
     b: Vec<u8>,
 }
 
+#[derive(Default)]
 pub struct Engine {
     pub rules: Rules,
     /// Number of parallel workers. `0` means "use the Rayon default".
@@ -234,16 +235,6 @@ pub struct Engine {
     /// where the pattern matched the line *text* but not its newline, so a
     /// removed banner left a blank line behind.
     pub keep_blank_lines: bool,
-}
-
-impl Default for Engine {
-    fn default() -> Self {
-        Self {
-            rules: Rules::default(),
-            workers: 0,
-            keep_blank_lines: false,
-        }
-    }
 }
 
 impl Engine {
@@ -373,7 +364,7 @@ impl Engine {
                     buf.truncate(keep);
                     removed += drop as u64;
                 }
-                pending = pending + keep.min(buf.len());
+                pending += keep.min(buf.len());
             } else {
                 if lead > keep {
                     buf.drain(..lead - keep);
@@ -428,7 +419,13 @@ impl Engine {
 
         if self.rules.line_rules_active() {
             scratch.a.clear();
-            line_filter(para, &self.rules, self.keep_blank_lines, &mut scratch.a, stats);
+            line_filter(
+                para,
+                &self.rules,
+                self.keep_blank_lines,
+                &mut scratch.a,
+                stats,
+            );
             current = &scratch.a;
         }
 
@@ -708,12 +705,9 @@ pub fn plan_ranges(data: &[u8], workers: usize) -> Vec<(usize, usize)> {
     let step = len / targets;
     let mut pos = 0usize;
     for t in 1..targets {
-        match paragraph_start_at(data, step * t, pos) {
-            Some(p) => {
-                ranges.push((pos, p));
-                pos = p;
-            }
-            _ => {}
+        if let Some(p) = paragraph_start_at(data, step * t, pos) {
+            ranges.push((pos, p));
+            pos = p;
         }
     }
     ranges.push((pos, len));
@@ -787,7 +781,10 @@ mod tests {
         }
         for (s, _) in &ranges {
             // every range must start right after "\n\n" (or at 0)
-            assert!(*s == 0 || &data[*s - 2..*s] == b"\n\n", "unaligned start {s}");
+            assert!(
+                *s == 0 || &data[*s - 2..*s] == b"\n\n",
+                "unaligned start {s}"
+            );
         }
     }
 
@@ -812,13 +809,13 @@ mod tests {
         let mut data: Vec<u8> = Vec::new();
         while data.len() < 400_000 {
             data.extend_from_slice(b"head");
-            data.extend(std::iter::repeat(b'\n').take(1 + rand() % 10));
+            data.extend(std::iter::repeat_n(b'\n', 1 + rand() % 10));
             match rand() % 3 {
                 0 => data.extend_from_slice(b"[ mysqld ]\n body\n"),
                 1 => data.extend_from_slice(b"plain prose line\n"),
                 _ => data.extend_from_slice(b"----------\n\tTABBED \n"),
             }
-            data.extend(std::iter::repeat(b'\n').take(1 + rand() % 8));
+            data.extend(std::iter::repeat_n(b'\n', 1 + rand() % 8));
         }
 
         // the set of offsets the decomposition itself produces; only offset 0
@@ -841,8 +838,14 @@ mod tests {
 
         for workers in [1usize, 2, 3, 5, 7, 11, 16, 64] {
             for (s, e) in plan_ranges(&data, workers) {
-                assert!(s == 0 || starts[s], "worker {workers}: start {s} is not a paragraph start");
-                assert!(e == 0 || e == data.len() || starts[e], "worker {workers}: end {e} is not a paragraph start");
+                assert!(
+                    s == 0 || starts[s],
+                    "worker {workers}: start {s} is not a paragraph start"
+                );
+                assert!(
+                    e == 0 || e == data.len() || starts[e],
+                    "worker {workers}: end {e} is not a paragraph start"
+                );
             }
         }
     }
@@ -878,7 +881,8 @@ mod tests {
             b"\n".to_vec(),
             b"text".to_vec(),
         ];
-        let mut parts: Vec<(Vec<u8>, Stats)> = parts.into_iter().map(|p| (p, Stats::default())).collect();
+        let mut parts: Vec<(Vec<u8>, Stats)> =
+            parts.into_iter().map(|p| (p, Stats::default())).collect();
         engine.fix_seams(&mut parts);
         let joined: Vec<u8> = parts.into_iter().flat_map(|(p, _)| p).collect();
         assert_eq!(joined, b"\n\ntext".to_vec());

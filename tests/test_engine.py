@@ -680,9 +680,10 @@ class TestLegacyMeasurements:
     Two of them were wrong. The chunk trimming figure came from a model of
     `process_chunk` that trimmed the tail of the last chunk, which the code
     never did, and the MD5 figure timed the regular expressions together with
-    the hashing and so attributed the scan to the dead code. `main` is not in
-    this repository any more, so the replay lives in a committed script and
-    these tests pin the script against inputs whose answer is known by hand.
+    the hashing and so attributed the scan to the dead code. The published
+    implementation is no longer on `main` (it lives on at commit `84314d6`),
+    so the replay lives in a committed script and these tests pin the script
+    against inputs whose answer is known by hand.
     """
 
     def test_only_middle_chunks_are_trimmed(self, tmp_path):
@@ -756,7 +757,9 @@ class TestLegacyMeasurements:
         synthetic input whose arithmetic is computed here independently. The
         real `mysql-9.2.info` fixture is not in the repository, so the doc is
         checked for the *shape* of the claim and the corrected number rather
-        than re-derived.
+        than re-derived. The wording pins the terminology PERFORMANCE.md
+        defines: "the published implementation" (commit `84314d6`) vs "the
+        rewrite".
         """
         with open(PERFORMANCE, encoding="utf-8") as fh:
             doc = fh.read()
@@ -772,8 +775,8 @@ class TestLegacyMeasurements:
         assert "silently discards 727,709 chars" not in doc
         assert "md5 pass over 2,027 matches: 0.950s" not in doc
         # the defect categories must be separated (item: "fixed 5 defects")
-        assert "five defects on `main`" in doc
-        assert "two bugs found and\nfixed inside this branch" in doc
+        assert "five defects in the published implementation" in doc
+        assert "two bugs found and fixed inside the rewrite" in doc
 
 
 def _number(text: str, label: str) -> int:

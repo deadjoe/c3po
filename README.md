@@ -2,16 +2,16 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python Version](https://img.shields.io/badge/python-3.6%2B-blue.svg)](https://www.python.org/downloads/)
-[![Code Style: Black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 [![Dependency Management: uv](https://img.shields.io/badge/dependency%20management-uv-blue.svg)](https://github.com/astral-sh/uv)
 
 A powerful and efficient tool for converting INFO format files to clean text format while preserving content integrity.
 
 ## Features
 
-- **Two engines**: a Rust engine (`native/`, ~790x the published speed) used
-  automatically when it is built, and a pure Python fallback that needs no
-  toolchain at all. See [PERFORMANCE.md](PERFORMANCE.md) for the measurements.
+- **Two engines**: a Rust engine (`native/`, 696-819x the published speed on
+  the 19 MiB benchmark) used automatically when it is built, and a pure Python
+  fallback that needs no toolchain at all. See [PERFORMANCE.md](PERFORMANCE.md)
+  for the measurements.
 - **Deterministic output**: byte identical for any worker count, chunk size or
   scheduling order, checked against a byte level oracle by differential fuzzing
 - **Efficient Processing**: Handles large files with parallel processing and automatic chunking
@@ -27,7 +27,7 @@ A powerful and efficient tool for converting INFO format files to clean text for
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/c3po.git
+git clone https://github.com/deadjoe/c3po.git
 cd c3po
 
 # Create and activate virtual environment with uv
@@ -42,7 +42,7 @@ uv pip install -r requirements.txt
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/c3po.git
+git clone https://github.com/deadjoe/c3po.git
 cd c3po
 
 # Create and activate virtual environment
@@ -158,18 +158,21 @@ Measured on `mysql-9.2.info` (19 MiB), 10 cores:
 | native engine, 10 workers | 0.015 s | 1265 MiB/s | 819x |
 
 The native engine reaches ~3.0 GiB/s on a 512 MiB file and ~3.1 GiB/s on a
-2 GiB file. Reproduce with:
+2 GiB file. `mysql-9.2.info` is a ~19 MiB MySQL documentation info file that
+is too large to ship in the repository; generate a synthetic corpus of the
+same shape with `python3 tools/gen_big.py --mb 19 --out mysql-9.2.info`, or
+point `--input` at any makeinfo style `.info` file. Reproduce with:
 
 ```bash
 python3 tools/benchmark.py --input mysql-9.2.info --rounds 3
 ```
 
-[PERFORMANCE.md](PERFORMANCE.md) documents the defects that were fixed (separating
-the ones that were on `main` from the two this branch introduced and fixed
-itself), and how equivalence against a byte level oracle is proven. The pure
-Python path and the native engine are byte identical on every input the fuzzer
-generates; an earlier revision of these documents described three differences as
-accepted, and they were defects.
+[PERFORMANCE.md](PERFORMANCE.md) documents the defects that were fixed in the
+published implementation (commit `84314d6`) separately from the two bugs the
+rewrite introduced and fixed itself, and how equivalence against a byte level
+oracle is proven. The pure Python path and the native engine are byte identical
+on every input the fuzzer generates; an earlier revision of these documents
+described three differences as accepted, and they were defects.
 
 - Memory usage scales efficiently with file size through chunked processing
 - Parallel processing utilizes available CPU cores for optimal performance

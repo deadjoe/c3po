@@ -235,6 +235,11 @@ pub struct Engine {
     /// where the pattern matched the line *text* but not its newline, so a
     /// removed banner left a blank line behind.
     pub keep_blank_lines: bool,
+    /// Range size gate override. `None` means "read `C3PO_FORCE_RANGES`".
+    ///
+    /// Tests set this instead of mutating the process environment. See
+    /// `range_gate` for why that matters.
+    pub range_gate: Option<usize>,
 }
 
 impl Engine {
@@ -243,7 +248,15 @@ impl Engine {
             rules,
             workers,
             keep_blank_lines: false,
+            range_gate: None,
         }
+    }
+
+    /// Force multi range splitting on small inputs, for tests only.
+    #[cfg(test)]
+    pub fn with_range_gate(mut self, gate: usize) -> Self {
+        self.range_gate = Some(gate);
+        self
     }
 
     /// Convert a file on disk. Uses `mmap` + Rayon and never materialises the
@@ -307,7 +320,10 @@ impl Engine {
     /// Ranges are independent: each one owns whole paragraphs, so the results
     /// can be concatenated in order without any cross range communication.
     fn process_ranges(&self, input: &[u8]) -> Vec<(Vec<u8>, Stats)> {
-        let ranges = plan_ranges(input, self.workers);
+        let ranges = match self.range_gate {
+            Some(gate) => plan_ranges_with_gate(input, self.workers, gate),
+            None => plan_ranges(input, self.workers),
+        };
         ranges
             .par_iter()
             .map(|&(start, end)| {
@@ -684,19 +700,46 @@ fn find_paragraph_end(hay: &[u8]) -> Option<usize> {
 /// after a `\n\n`, so no paragraph is ever shared between two workers and the
 /// concatenated result is identical to a single threaded run.
 pub fn plan_ranges(data: &[u8], workers: usize) -> Vec<(usize, usize)> {
+    plan_ranges_with_gate(data, workers, range_gate())
+}
+
+/// The size gate below which a document is never split into ranges.
+///
+/// `C3PO_FORCE_RANGES` lowers it. It exists so the differential fuzzer can
+/// exercise multi range seams on tiny inputs instead of having to generate
+/// 64 KiB documents for every case.
+///
+/// This reads a process wide environment variable, which is why the tests do
+/// not go through it: `std::env::set_var` is `unsafe` because it is not
+/// thread safe, and `cargo test` runs tests in parallel threads. A test that
+/// set the variable would race with `ranges_are_paragraph_aligned` and
+/// `range_boundaries_are_decomposition_starts` reading it at the same time, and
+/// with its own `remove_var`. Tests use `Engine::with_range_gate` instead, so
+/// the only `unsafe` left in the crate is the read only `mmap`.
+pub fn range_gate() -> usize {
+    std::env::var("C3PO_FORCE_RANGES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1 << 16)
+}
+
+/// `plan_ranges` with an explicit gate, for callers that must not touch the
+/// process environment.
+///
+/// Args:
+///     data: the document
+///     workers: requested parallelism, clamped to 1..=256
+///     gate: documents smaller than this are returned as a single range
+///
+/// Returns:
+///     Vec<(usize, usize)>: contiguous, paragraph aligned ranges
+pub fn plan_ranges_with_gate(data: &[u8], workers: usize, gate: usize) -> Vec<(usize, usize)> {
     let len = data.len();
     if len == 0 {
         return vec![(0, 0)];
     }
     let workers = workers.clamp(1, 256);
     let targets = (workers * 4).max(1);
-    // `C3PO_FORCE_RANGES` lowers the size gate. It exists so the differential
-    // fuzzer can exercise multi range seams on tiny inputs instead of having to
-    // generate 64 KiB documents for every case.
-    let gate: usize = std::env::var("C3PO_FORCE_RANGES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1 << 16);
     if len < gate || targets <= 1 {
         return vec![(0, len)];
     }
@@ -866,11 +909,11 @@ mod tests {
     /// two. The output then depended on the worker count.
     #[test]
     fn blank_line_run_spanning_three_ranges_collapses() {
-        // force a split so the ranges are tiny and land inside the newline run
-        unsafe {
-            std::env::set_var("C3PO_FORCE_RANGES", "1");
-        }
-        let engine = Engine::new(Rules::default(), 5);
+        // force a split so the ranges are tiny and land inside the newline run.
+        // Set on the engine, not on the process: `std::env::set_var` is `unsafe`
+        // and `cargo test` runs tests in parallel, so a global write here would
+        // race with the other `plan_ranges` tests reading it.
+        let engine = Engine::new(Rules::default(), 5).with_range_gate(1);
         let data = b"-------------- \n\n]\n\n\n\n\n";
         let (out, _) = engine.convert_bytes(data);
         assert_eq!(out, b"\n\n]\n\n".to_vec());
@@ -886,8 +929,25 @@ mod tests {
         engine.fix_seams(&mut parts);
         let joined: Vec<u8> = parts.into_iter().flat_map(|(p, _)| p).collect();
         assert_eq!(joined, b"\n\ntext".to_vec());
-        unsafe {
-            std::env::remove_var("C3PO_FORCE_RANGES");
-        }
+    }
+
+    /// The gate must be an engine property, not a process global.
+    ///
+    /// Regression test for the `unsafe { std::env::set_var(...) }` that used to
+    /// live in `blank_line_run_spanning_three_ranges_collapses`. Two tests in
+    /// this module call `plan_ranges` while that one mutated the environment,
+    /// which is a data race the compiler only warns about via `unsafe`.
+    #[test]
+    fn the_range_gate_is_per_engine_not_per_process() {
+        let data = b"a\n\nb\n\nc\n\nd".to_vec();
+        let split = Engine::new(Rules::default(), 4).with_range_gate(1);
+        let single = Engine::new(Rules::default(), 4);
+        // The gated engine must actually split; the default one must not.
+        let (gated, _) = split.convert_bytes(&data);
+        let (plain, _) = single.convert_bytes(&data);
+        assert_eq!(gated, plain);
+        // and the gate really changed the plan, not just the output
+        assert!(plan_ranges_with_gate(&data, 4, 1).len() > 1);
+        assert_eq!(plan_ranges_with_gate(&data, 4, usize::MAX).len(), 1);
     }
 }

@@ -182,7 +182,8 @@ described three differences as accepted, and they were defects.
 ## Tests
 
 ```bash
-cargo test --release --manifest-path native/Cargo.toml   # engine unit tests
+cargo build --release --manifest-path native/Cargo.toml  # native engine binary
+cargo test  --release --manifest-path native/Cargo.toml  # engine unit tests
 pip install -r requirements-dev.txt                      # pytest, dev only
 python -m pytest tests -q                                # CLI, rules, defects
 python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
@@ -190,9 +191,10 @@ python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
 python3 tools/check_edge_cases.py                        # empty/CRLF/UTF-8/oversized
 ```
 
-The `cargo test` command above builds the release binary, and the Python
-suite uses it when present; if it has not been built, the tests that need
-it are skipped rather than failed, and everything else still runs.
+The build is optional but recommended: without the binary the tests that need
+it are skipped rather than failed, and the fuzz and edge case tools report
+what is missing. To compare only the pure Python path, pass `--engines=python`
+to the fuzzer.
 
 The fuzzer compares the native engine *and* `c3po.py --engine=python` against
 `tools/oracle.py`, an independent byte level specification, over 9 rule sets x

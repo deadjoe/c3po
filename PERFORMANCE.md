@@ -17,10 +17,15 @@ python3 tools/benchmark.py --input mysql-9.2.info --rounds 3
 
 | engine | time | throughput | speedup |
 |---|---:|---:|---:|
-| `python-legacy` (published `main`) | 12.2746 s | 1.5 MiB/s | 1.0x |
-| `python` (`c3po.py --engine=python`) | 0.9982 s | 19.0 MiB/s | **12.3x** |
-| `native-1` (Rust, 1 worker) | 0.0180 s | 1055 MiB/s | **683x** |
-| `native-10` (Rust, 10 workers) | 0.0155 s | 1220 MiB/s | **790x** |
+| `python-legacy` (published `main`) | 12.2688 s | 1.5 MiB/s | 1.0x |
+| `python` (`c3po.py --engine=python`) | 1.0513 s | 18.0 MiB/s | **11.7x** |
+| `native-1` (Rust, 1 worker) | 0.0176 s | 1075 MiB/s | **696x** |
+| `native-10` (Rust, 10 workers) | 0.0150 s | 1265 MiB/s | **819x** |
+
+(`--rounds 5`. The Python row is a little slower than an earlier revision of
+this table recorded, because the pure Python path now works per paragraph on
+bytes instead of running six whole file regexes over a decoded `str`; that is
+what makes the two engines byte identical, see section 3.)
 
 Scaling, native engine only (the pure Python path takes minutes at this size):
 
@@ -52,18 +57,24 @@ converted output held in per range buffers (1.37 GB). The 19 MiB run peaks at
 ## 2. What was actually slow
 
 Per rule, measured on `mysql-9.2.info` with the published regular expressions
-and the published 1 MiB chunking:
+and the published 1 MiB chunking. The rules are replayed **chained**, the way
+`main` applied them (each rule sees the output of the previous one), because
+measuring each pattern on the raw text instead overstates every rule after
+`menu`:
 
-| rule | time | bytes removed | matches | largest single match |
-|---|---:|---:|---:|---:|
-| `headers` | 0.148 s | 38,907 | 598 | – |
-| `separator` | 0.154 s | 55,231 | 1374 | – |
-| **`menu`** | **11.700 s** | **1,748,983** | **5** | **771,884** |
-| `menu_items` | 0.110 s | 101,719 | 872 | – |
-| `control_chars` | 0.055 s | 11,506 | 11506 | – |
-| `empty_lines` | 0.114 s | 3,010 | – | – |
+```
+$ python3 tools/measure_legacy_costs.py --per-rule
+  rule                time      removed   matches    largest
+  headers           0.274s       38,907       598         77
+  separator         0.294s       55,231     1,374         97
+  menu             11.229s    1,897,385         5    920,286
+  menu_items        0.201s      101,351       868      2,499
+  control_chars     0.100s       11,470    11,470          1
+  empty_lines       0.220s        2,101         0          0
+  total            12.317s
+```
 
-One rule accounted for **95% of the entire runtime** and produced only five
+One rule accounted for **91% of the entire runtime** and produced only five
 matches. The pattern is
 
 ```python
@@ -83,7 +94,8 @@ line. The match length grows super linearly with the input:
 | 16 MiB | 12,586,273 |
 
 A 16x larger input produces a 484x larger match. At 19 MiB the whole run needs
-6.8 s for those five matches alone.
+6.8 s for those five matches alone (and 11.2 s once the chunk trimming and the
+second `sub` pass are included, as the table above shows).
 
 The native engine has no regular expressions at all. Every rule is a hand
 written byte scanner over the paragraph, so the cost is linear in the number of
@@ -95,12 +107,31 @@ bytes by construction and cannot be super linear for any input.
 
 These are not style issues; each one changed or destroyed the output.
 
+Two categories are kept apart here, because an earlier revision of this file
+ lumped them together and claimed "five fixed defects" when three of them were
+bugs this branch had introduced and then fixed before anyone used it:
+
+| | defect | where it was |
+|---|---|---|
+| 3.1 | `menu` rule deleted legitimate content | published `main` |
+| 3.2 | chunk trimming silently discarded content | published `main` |
+| 3.3 | hashing that was never read | published `main` |
+| 3.4 | verification was not reproducible | published `main` |
+| 3.5 | planner boundary and seam repair | **this branch**, first version of the new code |
+| 3.6 | verification could never pass | published `main` |
+| 3.7 | the Python path diverged from the oracle | published `main` |
+
+So: **five defects on `main`** (3.1, 3.2, 3.3, 3.4, 3.6), **two bugs found and
+fixed inside this branch** (3.5), and **three Python only divergences** (3.7).
+
 ### 3.1 The `menu` rule deleted legitimate content
 
-On `mysql-9.2.info` the `menu` rule removed **1,748,983 characters (8.8% of the
-document)**. The native `menu` rule, which requires a line that *starts* with
-`[` and contains `menu`, matches **0** times on the same file. The removed text
-was ordinary documentation, not a menu.
+On `mysql-9.2.info` the `menu` rule removed **1,897,385 characters (9.5% of the
+19,873,724 decoded characters)** in five matches, the largest of them 920,286
+characters long. Measured by `tools/measure_legacy_costs.py --per-rule`. The
+native `menu` rule, which requires a line that *starts* with `[` and contains
+`menu`, matches **0** times on the same file. The removed text was ordinary
+documentation, not a menu.
 
 The published `menu` pattern is now replaced by a bounded one:
 
@@ -111,24 +142,52 @@ r'^[^\S\n]*\[[^\n]*?menu[^\n]*?\][^\S\n]*(?:\n[^\n]*)*'   # re.MULTILINE
 It cannot leave its own paragraph, so it is linear and it cannot swallow the
 document. Regression test: `TestPublishedDefects::test_menu_rule_does_not_swallow_the_document`.
 
-### 3.2 Chunk trimming silently discarded 3.66% of the document
+### 3.2 Chunk trimming silently discarded 1.62% of the document
 
-The chunked path ended every chunk with
+The chunked path trimmed the *middle* chunks at both ends - the first and the
+last chunk were left alone:
 
 ```python
-last_para_end = content.rfind('\n\n')
-if last_para_end > 0:
-    content = content[:last_para_end]
+if not is_first_chunk and not is_last_chunk:
+    first_para_start = content.find('\n\n')
+    if first_para_start > 0:
+        content = content[first_para_start + 2:]   # head discarded
+    last_para_end = content.rfind('\n\n')
+    if last_para_end > 0:
+        content = content[:last_para_end]          # tail discarded
 ```
 
-The intent was to avoid splitting a paragraph, but the discarded tail was never
-restored - the chunks were simply concatenated afterwards. Measured on
-`mysql-9.2.info`:
+Neither discarded piece was ever restored - the chunks were simply
+concatenated afterwards. Measured on `mysql-9.2.info`:
 
 ```
-chunk trim: keeps 19,146,015 of 19,873,724 chars
-            -> silently discards 727,709 chars (3.66%)
+$ python3 tools/measure_legacy_costs.py
+chunk trimming (middle chunks only, both ends):
+  chunks            : 19 (17 trimmed, 2 left alone)
+  keeps              : 19,552,313 of 19,873,724 chars
+  head discarded    : 10,091 chars
+  tail discarded    : 311,320 chars
+  total discarded   : 321,411 chars (1.62%)
 ```
+
+An earlier revision of this file quoted **727,709 chars (3.66%)**. That number
+is reproducible, but not from `main`'s code: it is what you get if you trim the
+tail of *every* chunk instead of only the middle ones. All three models, run on
+the same file:
+
+| model | loss |
+|---|---:|
+| middle chunks, both ends (**what `process_chunk` does**) | 321,411 (1.62%) |
+| tail of every chunk (the figure that was published) | 727,709 (3.66%) |
+| head and tail of every chunk | 904,864 (4.55%) |
+
+The figure above is a replay of the real function on the real file; `tools/measure_legacy_costs.py`
+is committed so it can be re-run, and `TestLegacyMeasurements` pins its
+arithmetic on inputs whose answer is known by hand.
+
+The unit is characters, not bytes: `main` read the file in text mode with
+`errors='replace'`, and that decode already changes 19,874,737 bytes into
+19,873,724 characters (section 3.7).
 
 The new chunked path is *paragraph aligned* instead: `FileHandler.plan_ranges`
 chooses range boundaries that sit immediately after a `\n\n`, so no paragraph is
@@ -142,16 +201,31 @@ End to end, the published implementation produced 17,462,754 bytes from a
 
 `process_chunk` and `process_format_markers` computed an MD5 for every match
 and stored it in `removed_content_hashes`. Nothing ever read that dictionary.
-Cost, measured with the fast patterns so the regular expressions are not the
-dominant term:
+
+The earlier figure for this ("2,027 matches: 0.950s") could not be reproduced.
+All 15 non empty subsets of the four bounded chunk rules were run over the file,
+chained and both trimmed and untrimmed, and not one of the 30 combinations
+yields 2,027 matches; the nearest totals are 1,099 and 9,722. Whatever was
+measured then, it was not this. Timing only the hashing loop, with the matches
+collected first:
 
 ```
-md5 pass over 2,027 matches: 0.950s (result was never read)
+$ python3 tools/measure_legacy_costs.py --with-menu
+md5 over 14,792 matches (16,263,161 bytes of match text, largest 12,586,273):
+  regular expressions, not the waste : 0.448s
+  published `menu` scan              : 6.841s
+  hashing only, thrown away          : 0.037s
+  unique digests stored, never read  : 862
 ```
 
-With the published `menu` pattern the same pass also hashes multi megabyte
-match strings. The hashing, the `hashlib` import and the `shutil`/`subprocess`
-unused imports are gone.
+So the honest conclusion is weaker than the one originally published: the dead
+hashing pass costs **0.037 s** of a 12.27 s run, not 0.950 s. It is still worth
+deleting - it is dead code, it allocates a dictionary of 862 digests, and with
+the published `menu` pattern it hashes 12.6 MB single match strings - but it
+was never the bottleneck. The bottleneck was the `menu` scan itself (6.8 s).
+
+The hashing, the `hashlib` import and the `shutil`/`subprocess` unused imports
+are gone.
 
 ### 3.4 Verification was not reproducible
 
@@ -161,6 +235,12 @@ the Rust verifier now sample at evenly spaced offsets, which makes the score a
 function of the input alone.
 
 ### 3.5 Two parallelism defects, both worker-count dependent
+
+**These two were not defects on `main`.** They were bugs in the first version of
+the paragraph aligned planner and seam repair written *on this branch*, found by
+the differential fuzzer before the branch was finished, and fixed inside the
+same branch. They are recorded because the tests that pin them are the reason
+the defects cannot come back, not because the published tool ever had them.
 
 The first paragraph aligned planner snapped every range boundary to "the first
 `\n\n` at or after the target offset". That is *not* the same as the offset the
@@ -212,43 +292,67 @@ correct output. The Rust verifier now takes the converter's own
 converter did not claim to remove much; paragraph structure and keyword
 retention are structural signals and always count.
 
+### 3.7 The pure Python path diverged from the oracle in three ways
+
+All three were on `main`, and all three were invisible to the differential
+fuzzer because that fuzzer only compared the **native** engine against the
+oracle. The Python path was not a candidate.
+
+1. **`menu` crossed blank lines.** The published pattern, and its bounded
+   rewrite, ended in `(?:\n[^\n]*)*`, which walks over blank lines too. On
+   `"First paragraph.\n\n[Main menu]\n* Item one\n\nSecond paragraph.\n"` the
+   Python engine deleted every paragraph after the menu, while `main`'s
+   replacement, the native engine and the oracle all kept them.
+2. **Invalid UTF-8 was rewritten.** The path decoded with
+   `errors='replace'` before running the rules, so `\xed\xa0\x80` (a surrogate,
+   invalid UTF-8) came out as three U+FFFD characters. The native engine and
+   the oracle pass those bytes through untouched.
+3. **A `[name]` inside a paragraph was collapsed.** `menu_items` is
+   `^\s*\[([^]]+)\].*?(?=\n\n|\Z)` with `re.DOTALL`, so it matched at the start
+   of *any* line and ran to the end of the paragraph: `a\n[foo] bar baz\nc` was
+   replaced by `foo`, dropping `bar baz` and `c`. The leading `\s*` also ate the
+   blank line *in front of* a paragraph that starts with `[`. The oracle and the
+   native engine only collapse a paragraph whose *first* character is `[`.
+
+The fix is structural rather than a patch on the patterns: the Python path now
+applies the rules **per paragraph over raw bytes** (`clean_bytes` in
+`c3po.py`), which is exactly the definition `tools/oracle.py` encodes. `empty_lines`
+stays a whole document pass, because a run of line breaks can straddle the seam
+between two parallel ranges.
+
+`--blank-lines` and `--stats` / `--stats-json` are honoured by the Python path
+now as well; they used to be parsed and then only forwarded to the native
+subprocess, so `--engine=python --blank-lines=keep` silently behaved as `drop`.
+
 ---
 
-## 4. The two documented output differences
+## 4. There are no output differences between the engines any more
 
-The native engine and the pure Python path are **not** byte identical on every
-input, and that is deliberate. Both differences come from the same root cause:
-the Python patterns use `\s*` and `re.DOTALL`, which lets a match cross
-paragraph boundaries.
+An earlier revision of this section documented "two differences" between the
+native engine and the pure Python path and presented them as accepted. They were
+not accepted, they were bugs in the Python path (section 3.7), and a third one
+had gone unrecorded. All three are fixed, so the two engines are now byte
+identical on every input the fuzzer generates.
 
-1. **Blank lines in front of a `[block]` paragraph.**
-   `menu_items` is `^\s*\[([^]]+)\].*?(?=\n\n|\Z)` with `re.DOTALL`, so the
-   leading `\s*` may eat the blank line *before* the paragraph and delete it.
-   The native engine is paragraph aligned and never crosses a boundary, so it
-   keeps that blank line.
-
-2. **Residue from a substring match.**
-   The Python patterns anchor on `^\s*\[` but the match does not have to cover
-   the whole line, so a line such as `[SC] DeleteService SUCCESS` can leave the
-   trailing `SC` behind. The native engine removes the whole line.
-
-The native result is always a **superset**: it never drops content the Python
-path keeps. On `mysql-9.2.info`:
+On `mysql-9.2.info`:
 
 | output | bytes |
 |---|---:|
 | published `main` | 17,462,754 |
-| `c3po.py --engine=python` | 19,672,828 |
+| `c3po.py --engine=python` | 19,708,126 |
 | native, default (`--blank-lines=drop`) | 19,708,126 |
 | native, `--blank-lines=keep` | 19,708,721 |
 | byte level oracle | 19,708,126 |
 
 `--blank-lines=keep` reproduces the legacy artefact where the pattern matched
 the line *text* but not its newline, leaving a blank line behind. Both modes are
-checked against the oracle.
+checked against the oracle, on both engines.
 
-The difference is pinned by a test so it cannot change silently:
-`TestNativeEngine::test_known_difference_bracket_blocks`.
+The equality is pinned by tests so it cannot change silently:
+`TestNativeEngine::test_bracket_blocks_match_exactly`,
+`TestNativeEngine::test_matches_the_python_path`, and
+`TestPythonEngineEquivalence`, which runs 29 corpus inputs x 8 rule specs x
+2 blank line modes against the oracle and the same corpus through both engines.
 
 ---
 
@@ -263,14 +367,32 @@ python3 tools/fuzz_equivalence.py --cases 200 --seed 1234
 
 generates random documents (banner lines, separator runs, `[block]` paragraphs,
 control characters, `\n`-heavy regions, long single paragraph runs), converts
-each one with the native engine and the oracle across:
+each one with the **native engine, the pure Python script, and the oracle**
+across:
 
 - 9 rule sets (`all`, `none`, and 7 single rule subsets),
 - 2 blank line modes (`drop`, `keep`),
-- 7 worker counts (1, 2, 3, 5, 7, 11, 16),
+- 7 worker counts (1, 2, 3, 5, 7, 11, 16) for the native engine,
 
 and compares the results byte for byte. Every case also runs with
 `C3PO_FORCE_RANGES=1` so a 20 byte document still reaches the paragraph seams.
+
+The Python path is a candidate in its own right, not an afterthought. The first
+version of this fuzzer only compared native against oracle, which is exactly why
+the three Python only defects in section 3.7 survived a full release:
+
+```
+$ python3 tools/fuzz_equivalence.py --cases 20 --seed 3
+OK: 20 cases x 9 rule sets x 2 blank line modes x 3 engine configurations
+    = 1080 comparisons, all byte identical (engines: native,python)
+```
+
+Against the pre-fix `c3po.py` the same command fails on case 0, so it does
+catch the defect it was written for.
+
+Engines can be selected with `--engines native,python` and the script and
+interpreter overridden with `--script` / `--python` (or `C3PO_NATIVE_BIN` /
+`C3PO_PYTHON`), which is how the pre-fix comparison above is run.
 
 ```
 for s in 0 1 2 3 1234 20250101 4242 99 777 31337 555 11 22 33 44; do
@@ -339,6 +461,11 @@ python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 --workers 1,2,3,5,7,11
 # benchmarks
 python3 tools/benchmark.py --input mysql-9.2.info --rounds 3
 python3 tools/benchmark.py --input big-512.info --rounds 3 --skip-legacy
+
+# the corrected legacy figures quoted in sections 2 and 3.2 / 3.3
+python3 tools/measure_legacy_costs.py                # chunk trim loss
+python3 tools/measure_legacy_costs.py --with-menu   # dead md5 pass
+python3 tools/measure_legacy_costs.py --per-rule    # per rule table
 
 # large synthetic inputs
 python3 tools/gen_big.py --mb 512 --out /tmp/big-512.info

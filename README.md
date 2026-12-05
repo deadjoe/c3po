@@ -149,9 +149,9 @@ Measured on `mysql-9.2.info` (19 MiB), 10 cores:
 | engine | time | throughput | speedup |
 |---|---:|---:|---:|
 | published implementation | 12.27 s | 1.5 MiB/s | 1.0x |
-| pure Python (`--engine=python`) | 1.00 s | 19.0 MiB/s | 12.3x |
-| native engine, 1 worker | 0.018 s | 1055 MiB/s | 683x |
-| native engine, 10 workers | 0.016 s | 1220 MiB/s | 790x |
+| pure Python (`--engine=python`) | 1.05 s | 18.0 MiB/s | 11.7x |
+| native engine, 1 worker | 0.018 s | 1075 MiB/s | 696x |
+| native engine, 10 workers | 0.015 s | 1265 MiB/s | 819x |
 
 The native engine reaches ~3.0 GiB/s on a 512 MiB file and ~3.1 GiB/s on a
 2 GiB file. Reproduce with:
@@ -160,9 +160,12 @@ The native engine reaches ~3.0 GiB/s on a 512 MiB file and ~3.1 GiB/s on a
 python3 tools/benchmark.py --input mysql-9.2.info --rounds 3
 ```
 
-[PERFORMANCE.md](PERFORMANCE.md) documents the defects that were fixed, the two
-deliberate output differences between the engines, and how equivalence against a
-byte level oracle is proven.
+[PERFORMANCE.md](PERFORMANCE.md) documents the defects that were fixed (separating
+the ones that were on `main` from the two this branch introduced and fixed
+itself), and how equivalence against a byte level oracle is proven. The pure
+Python path and the native engine are byte identical on every input the fuzzer
+generates; an earlier revision of these documents described three differences as
+accepted, and they were defects.
 
 - Memory usage scales efficiently with file size through chunked processing
 - Parallel processing utilizes available CPU cores for optimal performance
@@ -178,9 +181,12 @@ python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
         --workers 1,2,3,5,7,11,16                        # differential fuzzing
 ```
 
-The fuzzer compares the native engine against `tools/oracle.py`, an independent
-byte level specification, over 9 rule sets x 2 blank line modes x 7 worker
-counts. Latest campaign: 472,500 comparisons, no mismatch.
+The fuzzer compares the native engine *and* `c3po.py --engine=python` against
+`tools/oracle.py`, an independent byte level specification, over 9 rule sets x
+2 blank line modes x 7 worker counts. Latest campaign: 472,500 comparisons, no
+mismatch. The Python path used to be excluded from that comparison, which is how
+its three divergences shipped; `--script` / `--python` / `--engines` select the
+candidates.
 
 ## Contributing
 

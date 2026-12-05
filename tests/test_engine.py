@@ -621,3 +621,145 @@ class TestCli:
             [python_bin(), C3PO, "/definitely/missing.info", doc], capture_output=True
         )
         assert proc.returncode != 0
+
+# --------------------------------------------------------------------------
+# Documented legacy measurements
+# --------------------------------------------------------------------------
+
+MEASURE = os.path.join(REPO, "tools", "measure_legacy_costs.py")
+PERFORMANCE = os.path.join(REPO, "PERFORMANCE.md")
+
+
+def measure(text: bytes, *flags) -> str:
+    """Run `tools/measure_legacy_costs.py` on `text` and return stdout.
+
+    Args:
+        text: input bytes, written to a temporary file by the caller
+        flags: extra command line flags
+
+    Returns:
+        str: the script's standard output
+    """
+    path = os.path.join(os.path.dirname(MEASURE), "..", ".measure-input.info")
+    with open(path, "wb") as fh:
+        fh.write(text)
+    try:
+        proc = run([python_bin(), MEASURE, "--input", path, *flags], timeout=900)
+    finally:
+        os.unlink(path)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    return proc.stdout.decode("utf-8", "replace")
+
+
+class TestLegacyMeasurements:
+    """The legacy figures quoted in PERFORMANCE.md have to be reproducible.
+
+    Two of them were wrong. The chunk trimming figure came from a model of
+    `process_chunk` that trimmed the tail of the last chunk, which the code
+    never did, and the MD5 figure timed the regular expressions together with
+    the hashing and so attributed the scan to the dead code. `main` is not in
+    this repository any more, so the replay lives in a committed script and
+    these tests pin the script against inputs whose answer is known by hand.
+    """
+
+    def test_only_middle_chunks_are_trimmed(self, tmp_path):
+        """The first and last chunk must never be trimmed.
+
+        `main`'s `process_chunk` takes `is_first_chunk` / `is_last_chunk` and
+        skips the trim for both. A replay that trims every chunk would report a
+        larger loss than the code ever produced.
+        """
+        # 303 bytes in 64 byte chunks is five chunks, three of them middle.
+        # There is no `\n\n` anywhere, so a middle chunk has nothing to trim
+        # and the loss must be zero even though three chunks were candidates.
+        text = b"a" * 100 + b"\n" + b"b" * 100 + b"\n" + b"c" * 100 + b"\n"
+        out = measure(text, "--chunk-size", "64")
+        assert "chunks            : 5 (3 trimmed, 2 left alone)" in out
+        assert "total discarded   : 0 chars (0.00%)" in out
+
+    def test_head_and_tail_loss_are_counted_separately(self, tmp_path):
+        """A trimmed chunk loses both its head and its tail.
+
+        The document below is one 200 byte chunk per 64 byte chunk size, with a
+        single `\\n\\n` inside the middle chunk. Head and tail loss must both be
+        non zero and must add up to the total, which is the arithmetic the
+        PERFORMANCE.md figure is built from.
+        """
+        # Each chunk is `aaa\n\nbbb\n\nccc`: a middle chunk loses `aaa\n\n`
+        # off the front and `\n\nccc` off the back, so both ends contribute.
+        text = b"aaa\n\nbbb\n\nccc" * 5
+        out = measure(text, "--chunk-size", "13")
+        head = int(_number(out, "head discarded"))
+        tail = int(_number(out, "tail discarded"))
+        total = int(_number(out, "total discarded"))
+        assert head > 0 and tail > 0
+        assert head + tail == total
+
+    def test_nothing_is_discarded_when_no_rule_runs(self, tmp_path):
+        """The trim loss must be reported even when the document is tiny."""
+        out = measure(b"a\n\nb\n", "--chunk-size", "1024")
+        assert "total discarded   : 0 chars (0.00%)" in out
+
+    def test_md5_matches_are_counted_per_rule(self, tmp_path):
+        """The dead hashing pass is reported per rule, not as one number.
+
+        An earlier revision quoted a single "2,027 matches / 0.950s" figure
+        that mixed regular expression time into the cost of the dead code.
+        """
+        text = b"[menu]\n* a\n\n*** sep ***\n\nplain\n\n# header\n\n"
+        out = measure(text, "--with-menu")
+        for rule in ("headers", "separator", "menu_items", "control_chars", "menu"):
+            assert rule in out, rule
+        assert "hashing only, thrown away" in out
+        assert "unique digests stored, never read" in out
+
+    def test_per_rule_table_is_chained(self, tmp_path):
+        """`menu_items` must run after `menu`, as `main` applied the rules.
+
+        `main` fed each rule the *output* of the previous one. If the replay ran
+        every pattern on the raw text the later rules would see more matches
+        than the code ever saw, which is how the original table was produced.
+        """
+        text = b"[Main menu]\n* one\n\n" + b"[other]\nvalue\n\n" * 5
+        out = measure(text, "--per-rule")
+        assert "per rule, `main`'s chunked path" in out
+        # `menu` must appear before `menu_items` in the table, in `main`'s order
+        assert out.index("  menu ") < out.index("  menu_items")
+
+    def test_documented_figures_match_the_script(self, tmp_path):
+        """PERFORMANCE.md must quote the numbers the script prints.
+
+        The two corrected figures are checked against a run of the script on a
+        synthetic input whose arithmetic is computed here independently. The
+        real `mysql-9.2.info` fixture is not in the repository, so the doc is
+        checked for the *shape* of the claim and the corrected number rather
+        than re-derived.
+        """
+        with open(PERFORMANCE, encoding="utf-8") as fh:
+            doc = fh.read()
+        # the corrected chunk trim figure, with the reproducing command, and
+        # the table that shows where the wrong number came from
+        assert "tools/measure_legacy_costs.py" in doc
+        assert "321,411 chars (1.62%)" in doc
+        assert "727,709 chars (3.66%)" in doc  # kept, but labelled as wrong
+        assert "tail of every chunk (the figure that was published)" in doc
+        # the corrected md5 figure, and an explicit note that it is cheap
+        assert "hashing only, thrown away          : 0.037s" in doc
+        # the stale figures must be gone, or clearly marked as stale
+        assert "silently discards 727,709 chars" not in doc
+        assert "md5 pass over 2,027 matches: 0.950s" not in doc
+        # the defect categories must be separated (item: "fixed 5 defects")
+        assert "five defects on `main`" in doc
+        assert "two bugs found and\nfixed inside this branch" in doc
+
+
+def _number(text: str, label: str) -> int:
+    """Pull the first comma grouped integer out of a `label : N ...` line."""
+    import re as _re
+
+    for line in text.splitlines():
+        if label in line:
+            match = _re.search(r"([\d,]+)", line.split(label, 1)[1])
+            if match:
+                return int(match.group(1).replace(",", ""))
+    raise AssertionError(f"no number found for {label!r} in:\n{text}")

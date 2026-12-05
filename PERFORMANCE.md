@@ -555,6 +555,86 @@ means *exactly those rules*, and `all` / `none` also work inside a list. An
 unknown name is an error, not a silent no-op - `c3po.py` logs it and exits 2,
 the oracle raises, and the native binary rejects the argument.
 
+### 5a. Edge cases, and the inputs the fuzzer does not generate
+
+Byte equivalence is necessary but not sufficient, so twenty hand written edge
+case documents were run through both engines x 6 rule specs = **120 runs**,
+comparing the output bytes *and* the exit code. Verification is deliberately
+left switched on: passing `--no-verify` would make the exit code comparison
+vacuous, and the exit code is the point.
+
+```
+$ python3 tools/check_edge_cases.py
+20 documents x 6 rule specs = 120 runs
+
+120 runs, 0 failures
+```
+
+| family | inputs |
+|---|---|
+| empty and near empty | `""`, `"\n"`, `"\n\n"`, no trailing newline |
+| newline heavy | 100,000 newlines then `end` |
+| line endings | CRLF, CR only, mixed CRLF/LF/CR, BOM |
+| encoding | invalid UTF-8, a lone surrogate, NUL bytes |
+| very long lines | a 5 MB single line, an 8 MB paragraph with no newline |
+| rule specific | banner, `[ mysqld ]` mid paragraph, inline `[foo]`, only dashes, tab indent |
+
+Run against the code before the verifier fixes in section 4b, the same command
+reports **11 failures**, every one of them an exit code disagreement on byte
+identical output:
+
+```
+FAIL menu_banner.txt [all]        exit codes differ: native=0 python=1
+FAIL menu_banner.txt [headers]    exit codes differ: native=0 python=1
+FAIL nul_bytes.txt   [all]        exit codes differ: native=0 python=1
+FAIL only_dashes.txt [all]        exit codes differ: native=0 python=1
+FAIL tab_indent.txt  [all]        exit codes differ: native=0 python=1
+... (the same five across more rule specs)
+
+120 runs, 11 failures
+```
+
+`TestVerificationVerdictAgreement` reproduces 11 of those documents inside the
+suite, and `TestCliValidation` covers the option validation from section 5b:
+
+```
+$ python -m pytest tests -q -k "TestVerificationVerdictAgreement or TestCliValidation"
+32 passed
+```
+
+A separate check ran a 13 MB synthetic document (400,000 paragraphs, including
+blank paragraphs, banners, separators and `[block]` lines) through the oracle,
+the Python engine and the native engine at 1, 2, 7 and 64 workers across
+4 rule specs: **24 comparisons, 0 mismatches**.
+
+---
+
+## 5b. Every option value is validated
+
+`--rules` and `--blank-lines` were checked at parse time; `--engine` was not, so
+it fell through to the `auto` branch and a typo silently ran the engine the
+caller was trying to avoid. Before the fix all seven of these reported
+`Engine: native`:
+
+```
+--engine=auto  --engine=native  --engine=python
+--engine=bogus --engine=AUTO    --engine=Native  --engine=
+```
+
+The second gap was a message that lied about the choices: `--blank-lines`
+accepted `drop`, `keep` **and** `keep-blank`, but the error said "must be 'drop'
+or 'keep'", in both engines. They now say the same thing, character for
+character, and a test asserts it.
+
+Engine selection with `C3PO_NATIVE` pointing at something that is not an
+executable, measured:
+
+| `--engine` | result |
+|---|---|
+| `auto` | warning, then the pure Python path, exit 0 |
+| `native` | exit 2, "no c3po-native binary was found" |
+| `python` | the pure Python path, exit 0 |
+
 ---
 
 ## 6. How the native engine gets its speed

@@ -116,13 +116,15 @@ bugs this branch had introduced and then fixed before anyone used it:
 | 3.1 | `menu` rule deleted legitimate content | published `main` |
 | 3.2 | chunk trimming silently discarded content | published `main` |
 | 3.3 | hashing that was never read | published `main` |
-| 3.4 | verification was not reproducible | published `main` |
+| 3.4 | verification was not reproducible, and could not fail | published `main` |
 | 3.5 | planner boundary and seam repair | **this branch**, first version of the new code |
 | 3.6 | verification could never pass | published `main` |
 | 3.7 | the Python path diverged from the oracle | published `main` |
 
 So: **five defects on `main`** (3.1, 3.2, 3.3, 3.4, 3.6), **two bugs found and
 fixed inside this branch** (3.5), and **three Python only divergences** (3.7).
+Section 3.4 turned out to hold two separate defects, so the count of distinct
+`main` defects is six.
 
 ### 3.1 The `menu` rule deleted legitimate content
 
@@ -227,12 +229,43 @@ was never the bottleneck. The bottleneck was the `menu` scan itself (6.8 s).
 The hashing, the `hashlib` import and the `shutil`/`subprocess` unused imports
 are gone.
 
-### 3.4 Verification was not reproducible
+### 3.4 Verification was not reproducible, and could not fail on large files
 
-The verifier sampled paragraphs with `random` and no seed, so the reported
-integrity score changed from run to run on identical input. Both the Python and
-the Rust verifier now sample at evenly spaced offsets, which makes the score a
-function of the input alone.
+Two defects in `ContentValidator`, both on `main`.
+
+**Non reproducible.** The verifier sampled with `random` and no seed, so the
+reported integrity score changed from run to run on identical input. Six runs of
+the same 400 paragraph document reported 98.33% five times and 99.44% once. The
+culprits were `random.sample(paragraphs, ...)` in `_validate_content_sample`,
+`random.sample(proc_paragraphs, 50)` in `calculate_best_similarity` and
+`random.randint` in `_create_samples`. All three are now evenly spaced strides,
+`import random` is gone from `c3po.py`, and eight identical runs report the same
+score. The Rust verifier samples at evenly spaced offsets too.
+
+**Vacuous on large files.** `Converter.convert` called
+`validator.validate(samples, text, None, file_size)` and never passed
+`is_large_file`, which defaults to `False`. The small file branch then joined the
+three 100 KB probes into 300 KB and compared that against the *whole* output.
+On `mysql-9.2.info` that is 307,200 sample characters against 19,707,113 output
+characters - a length ratio of **64.15**, which the report clamps to 1.50. The
+pass condition is `length_ratio < 0.6`, so it could never fire:
+
+```
+before: Content integrity score: 100.00%
+        - Content length ratio: 1.50 (ideal: 0.7-1.2)     <- clamped, meaningless
+after:  Content integrity score: 84.37%
+        - Content length ratio: 0.85 (ideal: 0.7-1.2)
+        - Content sampling similarity: 1.05% (ideal: >10%)
+        - Information entropy ratio: 1.03 (ideal: 0.8-1.2)
+        - Statistical significance: 0.65 (ideal: >0.6)
+```
+
+The sampling branch already existed and already scales each probe by
+`file_size / len(sample)`; it was simply unreachable. `is_large_file=True` is now
+passed on the chunked path. The converted bytes are unchanged - only the report
+became real. `removed_hashes` is still passed as `None`; the parameter is kept
+for the signature but nothing reads it, and the dead hashing pass that used to
+fill it was removed in section 3.3.
 
 ### 3.5 Two parallelism defects, both worker-count dependent
 

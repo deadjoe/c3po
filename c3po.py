@@ -29,7 +29,6 @@ import os
 import sys
 import re
 import time
-import random
 import io
 import logging
 import shutil
@@ -1198,10 +1197,16 @@ class ContentValidator:
             samples['middle'] = content[middle_start:middle_start + sample_size]
             samples['end'] = content[-sample_size:]
             
-            # Random sampling
-            for i in range(3):
-                random_start = random.randint(0, max(0, len(content) - sample_size))
-                samples[f'random_{i}'] = content[random_start:random_start + sample_size]
+            # Evenly spaced probes, not random ones. The previous version drew
+            # three offsets with `random.randint` and no seed, so the integrity
+            # score of the same input changed from run to run; PERFORMANCE.md
+            # section 3.4 claims the verifier is a function of the input alone,
+            # and that claim was false until these were made deterministic.
+            # Three probes at a quarter, a half and three quarters cover the
+            # document about as well as three draws would, and reproducibly.
+            for i, fraction in enumerate((0.25, 0.5, 0.75)):
+                start = int((len(content) - sample_size) * fraction)
+                samples[f'probe_{i}'] = content[start:start + sample_size]
         
         return samples
     
@@ -1296,9 +1301,14 @@ class ContentValidator:
                 samples = [paragraphs[i * section_size] for i in range(sample_size)]
                 self.log.debug(f"Using stratified sampling, selecting one paragraph every {section_size} paragraphs")
             else:
-                # Random sampling
-                samples = random.sample(paragraphs, min(sample_size, len(paragraphs)))
-                self.log.debug("Using random sampling")
+                # Evenly spaced, not random. `random.sample` here made the
+                # integrity score depend on the interpreter's RNG state, so the
+                # same file could report a different score on every run.
+                step = max(1, len(paragraphs) // max(1, sample_size))
+                samples = [paragraphs[i * step % len(paragraphs)]
+                           for i in range(min(sample_size, len(paragraphs)))]
+                self.log.debug(
+                    f"Using evenly spaced sampling, one paragraph every {step}")
             
             # Calculate similarity
             for i, sample in enumerate(samples):
@@ -1376,10 +1386,19 @@ class ContentValidator:
         proc_paragraphs = self.re_paragraphs.split(processed_text)
         best_score = 0
         
-        # For large documents, use random sampling for comparison
+        # For large documents, compare against an evenly spaced subset. This was
+        # `random.sample(proc_paragraphs, 50)`, unseeded, which is the single
+        # largest source of run to run variation in the reported score: on a
+        # 400 paragraph document the score moved between 98.33% and 99.44% over
+        # six identical runs. A fixed stride over the whole document is both
+        # reproducible and a better spread than 50 random draws.
         if len(proc_paragraphs) > 50:
-            self.log.debug(f"Processed text has {len(proc_paragraphs)} paragraphs > 50, using random sampling of 50 paragraphs for comparison")
-            compare_set = random.sample(proc_paragraphs, 50)
+            stride = len(proc_paragraphs) / 50.0
+            compare_set = [proc_paragraphs[int(i * stride)] for i in range(50)]
+            self.log.debug(
+                f"Processed text has {len(proc_paragraphs)} paragraphs > 50, "
+                f"comparing against 50 evenly spaced paragraphs (stride "
+                f"{stride:.2f})")
         else:
             self.log.debug(f"Processed text has {len(proc_paragraphs)} paragraphs <= 50, using all paragraphs for comparison")
             compare_set = proc_paragraphs
@@ -1831,12 +1850,23 @@ class Converter:
                     processed_text = content.decode('utf-8', errors='replace')
                     # Improved verification method using multiple statistical indicators
                     if use_chunking:
-                        # Large files use sampling verification
+                        # Large files use sampling verification. `is_large_file`
+                        # has to be passed: without it `validate` falls into the
+                        # small file branch, concatenates the three 100 KB samples
+                        # into 300 KB and compares that against the *whole*
+                        # output. On mysql-9.2.info that is 307,200 sample chars
+                        # against 19,707,113 output chars, a ratio of 64.15 which
+                        # the report then clamps to 1.50 - so the length check
+                        # could never fail and the score was a meaningless 100%.
+                        # The sampling branch scales each sample by
+                        # file_size / len(sample) and reports 0.85, which is a
+                        # real measurement.
                         validation_result = self.validator.validate(
                             original_content_samples,
                             processed_text,
                             None,
                             file_size,
+                            is_large_file=True,
                         )
                     else:
                         # Small files use complete verification

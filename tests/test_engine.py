@@ -12,6 +12,7 @@ found in the published implementation and must not come back.
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -852,3 +853,175 @@ class TestMenuItemsRule:
         assert proc.returncode == 0, text
         assert "collateral damage" in text
         assert "--rules=all,-menu_items" in text
+
+
+# --------------------------------------------------------------------------
+# Verification determinism
+# --------------------------------------------------------------------------
+
+class TestVerificationIsDeterministic:
+    """The integrity score must be a function of the input alone.
+
+    PERFORMANCE.md section 3.4 claims the verifier samples at evenly spaced
+    offsets "which makes the score a function of the input alone". That claim
+    was false: `ContentValidator` still called `random.sample` in two places and
+    `random.randint` in a third, all unseeded. On a 400 paragraph document six
+    identical runs reported 98.33% five times and 99.44% once.
+    """
+
+    @staticmethod
+    def _document(paragraphs=400):
+        return "\n\n".join(
+            f"paragraph number {i} with words alpha beta gamma delta epsilon zeta"
+            for i in range(paragraphs)
+        ).encode() + b"\n"
+
+    def test_the_score_is_stable_across_runs(self, tmp_path):
+        """Eight runs of the same input must report the same score."""
+        src = tmp_path / "det.info"
+        src.write_bytes(self._document())
+        scores = set()
+        for index in range(8):
+            out = tmp_path / f"out{index}.txt"
+            proc = run([python_bin(), C3PO, str(src), str(out), "--engine=python"])
+            text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+            match = re.search(r"integrity score: ([\d.]+)%", text)
+            assert match, text
+            scores.add(match.group(1))
+        assert len(scores) == 1, f"score varied across runs: {sorted(scores)}"
+
+    def test_no_unseeded_randomness_remains_in_the_verifier(self):
+        """`random.sample` / `random.randint` must be gone from c3po.py.
+
+        A source level check, because the behavioural test above can pass by
+        luck: with 400 paragraphs the random branch is only reached for small
+        documents, so a regression could hide behind a sample that happens to
+        agree.
+        """
+        with open(C3PO, encoding="utf-8") as fh:
+            source = fh.read()
+        code = "\n".join(
+            line for line in source.splitlines() if not line.lstrip().startswith("#")
+        )
+        assert "random.sample(" not in code
+        assert "random.randint(" not in code
+        assert "import random" not in code
+
+    def test_the_same_input_gives_the_same_bytes(self, tmp_path):
+        """Output bytes must be stable too, not just the reported score."""
+        src = tmp_path / "det.info"
+        src.write_bytes(self._document())
+        first = tmp_path / "a.txt"
+        second = tmp_path / "b.txt"
+        run([python_bin(), C3PO, str(src), str(first), "--engine=python"])
+        run([python_bin(), C3PO, str(src), str(second), "--engine=python"])
+        assert first.read_bytes() == second.read_bytes()
+
+
+# --------------------------------------------------------------------------
+# Large file verification actually measures something
+# --------------------------------------------------------------------------
+
+class TestLargeFileVerification:
+    """`is_large_file` was never passed, so large file checks were vacuous.
+
+    `Converter.convert` called `ContentValidator.validate(samples, text, None,
+    size)` and left `is_large_file` at its default of False. The small file
+    branch then concatenated the three 100 KB samples into 300 KB and compared
+    that against the *whole* output. On mysql-9.2.info that is 307,200 sample
+    characters against 19,707,113 output characters: a length ratio of 64.15,
+    which the report clamps to 1.50. The pass condition is
+    `length_ratio < 0.6`, so it could never fire, and every large file scored a
+    meaningless 100%.
+    """
+
+    @staticmethod
+    def _samples(text: str, size: int):
+        """Build the same three probe dictionary `Converter.convert` builds."""
+        data = text.encode("utf-8")
+        return {
+            "start": data[:size].decode("utf-8", "replace"),
+            "middle": data[(len(data) - size) // 2:(len(data) - size) // 2 + size
+                           ].decode("utf-8", "replace"),
+            "end": data[-size:].decode("utf-8", "replace"),
+        }
+
+    def _validator(self):
+        sys.path.insert(0, REPO)
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("c3po_under_test", C3PO)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.ContentValidator(module.ConfigManager(), module.LogManager())
+
+    def test_a_gutted_large_output_fails_with_is_large_file(self):
+        """The sampling branch must reject an output that kept nothing."""
+        validator = self._validator()
+        text = "\n\n".join(
+            f"paragraph {i} keeps the words alpha beta gamma delta" for i in range(20000)
+        )
+        samples = self._samples(text, 100 * 1024)
+        ok, _report = validator.validate(samples, "x", None, len(text),
+                                         is_large_file=True)
+        assert ok is False
+
+    def test_the_old_call_signature_could_not_fail(self):
+        """Without `is_large_file` a *larger* output always passes.
+
+        This is the actual failure mode, and it is the opposite of what one
+        would guess. The sample is 300 KB; the output of a 19 MB conversion is
+        19 MB. Compared the old way, the length ratio is 64 and the report
+        clamps it to 1.50, so the `< 0.6` threshold can never fire. Any output
+        at all - however much of the document it kept - scored 100%.
+        """
+        validator = self._validator()
+        # Big enough that the three 100 KB probes are distinct parts of the
+        # document, the way they are for a real 19 MB file.
+        text = "\n\n".join(
+            f"paragraph {i} keeps the words alpha beta gamma delta" for i in range(20000)
+        )
+        samples = self._samples(text, 100 * 1024)
+        assert len(samples["start"]) == 100 * 1024
+        # A realistic conversion: the output is about the same size as the input,
+        # as mysql-9.2.info is (19,874,737 in, 19,708,126 out). The sample is
+        # only 300 KB, so the old comparison is several times out of scale.
+        paragraphs = text.split("\n\n")
+        big_output = "\n\n".join(paragraphs[: int(len(paragraphs) * 0.98)])
+        assert len(big_output) > len("".join(samples.values()))
+
+        ok, report = validator.validate(samples, big_output, None, len(text))
+        assert ok is True, report
+        # clamped to the top of the reported range: the tell
+        assert "Content length ratio: 1.50" in report
+        assert "Content integrity score: 100.00%" in report
+
+        # The same comparison with `is_large_file` scales each sample by
+        # file_size / len(sample), so the ratio lands near 1.0 and means
+        # something instead of saturating.
+        ok2, report2 = validator.validate(samples, big_output, None, len(text),
+                                          is_large_file=True)
+        ratio = [line for line in report2.splitlines()
+                 if line.startswith("- Content length ratio")][0]
+        assert "1.50" not in ratio, ratio
+
+    def test_convert_passes_is_large_file(self):
+        """`Converter.convert` must pass `is_large_file=True` on the chunked path."""
+        with open(C3PO, encoding="utf-8") as fh:
+            source = fh.read()
+        assert "is_large_file=True" in source
+
+    def test_a_good_large_output_still_passes(self, tmp_path):
+        """The fix must not turn a correct conversion into a failure."""
+        src = tmp_path / "big.info"
+        # Big enough to take the chunked path (chunk_size is 1 MiB)
+        src.write_bytes(("\n\n".join(
+            f"paragraph {i} keeps the words alpha beta gamma delta epsilon"
+            for i in range(60000)) + "\n").encode())
+        assert src.stat().st_size > 1024 * 1024
+        out = tmp_path / "big.txt"
+        proc = run([python_bin(), C3PO, str(src), str(out), "--engine=python"],
+                   timeout=600)
+        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "Content validation passed" in text

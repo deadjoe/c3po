@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """Re-measure the two costs PERFORMANCE.md quotes for the `main` implementation.
 
+Throughout this script, `main` means the published implementation from before
+the rewrite, at commit `84314d6` (`git show 84314d6:c3po.py`); the current
+`main` contains the rewrite, so the ref must not track the branch name.
+
 Both numbers used to be wrong, in opposite directions, and neither was
 reproducible from the repository. This script measures them the way `main`
 actually did the work, so the figures in PERFORMANCE.md can be checked:
@@ -53,7 +57,7 @@ import re
 import sys
 import time
 
-# The rule table exactly as `main` had it (git show main:c3po.py, the
+# The rule table exactly as `main` had it (git show 84314d6:c3po.py, the
 # `regex_patterns` dictionary in ConfigManager). The published `menu` pattern is
 # quadratic on some inputs, so it is measured separately and off by default.
 MAIN_PATTERNS = {

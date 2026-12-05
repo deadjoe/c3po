@@ -3,8 +3,8 @@
 
 Engines that are measured:
 
-  python-legacy   the published `main` branch implementation (fetched with
-                  `git show main:c3po.py`, never modified)
+  python-legacy   the published implementation from before the rewrite, fetched
+                  from commit 84314d6 and never modified
   python          the working tree `c3po.py` forced onto the pure Python path
                   with `--engine=python`
   native-1        the Rust engine, single threaded
@@ -56,11 +56,16 @@ def median(values):
 
 
 def legacy_script(tmpdir):
-    """Extract the published implementation from the main branch."""
+    """Extract the published implementation from before the rewrite.
+
+    Pinned to the commit that was `main` when this rewrite landed; after the
+    rewrite was merged, `main:c3po.py` is the new code, so the ref must not
+    track the branch name.
+    """
     path = os.path.join(tmpdir, "c3po_legacy.py")
     try:
         proc = subprocess.run(
-            ["git", "-C", REPO, "show", "main:c3po.py"],
+            ["git", "-C", REPO, "show", "84314d6:c3po.py"],
             capture_output=True, check=True,
         )
     except subprocess.CalledProcessError:
@@ -83,7 +88,7 @@ def collect_engines(args):
             if script:
                 engines.append(("python-legacy", [py, script]))
             else:
-                print("warning: could not read main:c3po.py, skipping python-legacy",
+                print("warning: could not read 84314d6:c3po.py, skipping python-legacy",
                       file=sys.stderr)
         engines.append(("python", [py, os.path.join(REPO, "c3po.py")]))
     finally:

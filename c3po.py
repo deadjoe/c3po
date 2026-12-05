@@ -2016,11 +2016,27 @@ class Converter:
 class NativeEngine:
     """Bridge to the compiled Rust engine in `native/`.
 
-    The Rust engine is a drop in replacement that produces the same output
-    (see PERFORMANCE.md for the two documented differences) roughly two orders
-    of magnitude faster. When the binary is not available everything keeps
-    working through the pure Python path, so the tool never gains a hard
-    dependency on a Rust toolchain.
+    The Rust engine is a drop in replacement that produces byte identical output
+    and roughly two orders of magnitude faster (PERFORMANCE.md section 1 and
+    section 4). When the binary is not available everything keeps working
+    through the pure Python path, so the tool never gains a hard dependency on
+    a Rust toolchain.
+
+    Engine selection, measured:
+
+    ==================  =========================  ==================
+    `C3PO_NATIVE`       `--engine`                 result
+    ==================  =========================  ==================
+    unset or valid      `auto`                     native
+    unset or valid      `native`                   native
+    unset or valid      `python`                   python
+    not executable      `auto`                     warning, then python
+    not executable      `native`                   exit 2
+    not executable      `python`                   python
+    ==================  =========================  ==================
+
+    Any other `--engine` value is rejected at parse time with exit 2; it used
+    to fall through to the `auto` branch and silently run the native engine.
     """
 
     #: paths searched for the compiled binary, in order
@@ -2150,6 +2166,18 @@ class Application:
                 enable_semantic_markers = True
             elif arg.startswith('--engine='):
                 engine = arg.split('=', 1)[1]
+                # Validated like `--rules` and `--blank-lines` are. Without this
+                # `--engine=bogus`, `--engine=AUTO` and `--engine=` all fell
+                # through to the `else` branch and silently ran the native
+                # engine, so a typo asked for the pure Python path and got the
+                # one the caller was trying to avoid. Measured: `auto`,
+                # `native`, `python`, `bogus`, `AUTO`, `Native` and the empty
+                # string all reported "Engine: native".
+                if engine not in ('auto', 'native', 'python'):
+                    self.log.error(
+                        "error: --engine must be 'auto', 'native' or 'python', "
+                        f"got '{engine}'")
+                    return None
             elif arg.startswith('--rules='):
                 rules = arg.split('=', 1)[1]
                 try:
@@ -2164,8 +2192,13 @@ class Application:
                 # reject the same bad value with the same wording instead of one
                 # of them silently ignoring it.
                 if blank_lines not in ('drop', 'keep', 'keep-blank'):
+                    # The message used to name only two values while the check
+                    # accepted three, so `--blank-lines=keep-blank` worked and
+                    # `--blank-lines=bogus` told the caller about a value that
+                    # would have been accepted.
                     self.log.error(
-                        f"error: --blank-lines must be 'drop' or 'keep', got '{blank_lines}'")
+                        "error: --blank-lines must be 'drop', 'keep' or "
+                        f"'keep-blank', got '{blank_lines}'")
                     return None
             elif arg == '--stats':
                 stats = True

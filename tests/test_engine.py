@@ -611,7 +611,11 @@ class TestPythonEngineEquivalence:
             capture_output=True,
         )
         assert proc.returncode != 0
-        assert b"--blank-lines must be 'drop' or 'keep'" in proc.stderr + proc.stdout
+        # The message now names all three accepted values; it used to offer two
+        # while `keep-blank` also worked. `TestCliValidation` pins that both
+        # engines use this exact wording.
+        assert (b"--blank-lines must be 'drop', 'keep' or 'keep-blank'"
+                in proc.stderr + proc.stdout)
 
     @pytest.mark.skipif(
         not os.path.exists(NATIVE), reason="native engine not built")
@@ -1180,3 +1184,126 @@ class TestVerificationVerdictAgreement:
         assert validator.count_content_paragraphs("a\n\n \n\nb") == 2
         assert validator.count_content_paragraphs("") == 0
         assert validator.count_content_paragraphs("\n\n\n") == 0
+
+
+# --------------------------------------------------------------------------
+# CLI validation and engine selection
+# --------------------------------------------------------------------------
+
+class TestCliValidation:
+    """Every option value is checked, and a bad one says so.
+
+    `--rules` and `--blank-lines` were validated at parse time but `--engine`
+    was not: `--engine=bogus`, `--engine=AUTO` and `--engine=` all fell through
+    to the `auto` branch and silently ran the native engine. Measured before the
+    fix: `auto`, `native`, `python`, `bogus`, `AUTO`, `Native` and the empty
+    string all reported "Engine: native".
+    """
+
+    @staticmethod
+    def _doc(tmp_path):
+        src = tmp_path / "in.info"
+        src.write_bytes(b"a\n\n[sec]\n\nb\n")
+        return src
+
+    def test_a_bad_engine_is_rejected(self, tmp_path):
+        src = self._doc(tmp_path)
+        for bad in ("bogus", "AUTO", "Native", "", "nativee"):
+            proc = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                            f"--engine={bad}"], timeout=120)
+            assert proc.returncode == 2, f"--engine={bad!r} exited {proc.returncode}"
+            assert b"--engine must be 'auto', 'native' or 'python'" in proc.stderr
+
+    @pytest.mark.parametrize("good", ["auto", "native", "python"])
+    def test_the_three_engine_values_are_accepted(self, tmp_path, good):
+        src = self._doc(tmp_path)
+        proc = run([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                    f"--engine={good}"], timeout=120)
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    def test_engine_is_case_sensitive_and_says_so(self, tmp_path):
+        """`--engine=Python` is a mistake, not a synonym."""
+        src = self._doc(tmp_path)
+        proc = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                        "--engine=Python"], timeout=120)
+        assert proc.returncode == 2
+        assert b"got 'Python'" in proc.stderr
+
+    @pytest.mark.parametrize("mode", ["drop", "keep", "keep-blank"])
+    def test_every_documented_blank_lines_value_works(self, tmp_path, mode):
+        src = self._doc(tmp_path)
+        proc = run([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                    f"--blank-lines={mode}"], timeout=120)
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    def test_the_blank_lines_error_names_all_three_values(self, tmp_path):
+        """The message used to offer two values while three were accepted."""
+        src = self._doc(tmp_path)
+        proc = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                        "--blank-lines=bogus"], timeout=120)
+        assert proc.returncode == 2
+        assert b"'drop', 'keep' or 'keep-blank'" in proc.stderr
+
+    def test_both_engines_use_the_same_blank_lines_wording(self, tmp_path):
+        src = self._doc(tmp_path)
+        py = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "p.txt"),
+                      "--blank-lines=bogus"], timeout=120)
+        nat = run_raw([NATIVE, str(src), str(tmp_path / "n.txt"),
+                       "--blank-lines=bogus"], timeout=120)
+        assert py.returncode == nat.returncode == 2
+
+        def message(stream):
+            """The error text with the Python logger's timestamp prefix removed."""
+            for line in stream.decode(errors="replace").splitlines():
+                if "blank-lines" not in line:
+                    continue
+                # `2026-12-05 16:46:56 [ERROR] error: ...` -> `error: ...`
+                return line.split("] ", 1)[-1].strip()
+            raise AssertionError("no blank-lines message")
+
+        assert message(py.stderr) == message(nat.stderr), (
+            message(py.stderr), message(nat.stderr))
+
+    def test_a_bad_rule_spec_is_rejected(self, tmp_path):
+        src = self._doc(tmp_path)
+        proc = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                        "--rules=not_a_rule"], timeout=120)
+        assert proc.returncode != 0
+
+    def test_auto_falls_back_to_python_when_native_is_missing(self, tmp_path):
+        """A missing binary must not be a hard failure under `auto`."""
+        src = self._doc(tmp_path)
+        env = dict(os.environ, C3PO_NATIVE="/nonexistent/c3po-native")
+        proc = run([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                    "--engine=auto"], timeout=120, env=env)
+        text = proc.stdout.decode(errors="replace") + proc.stderr.decode(errors="replace")
+        assert proc.returncode == 0, text
+        assert "pure Python path" in text
+        assert (tmp_path / "o.txt").read_bytes() == b"a\n\nsec\n\nb\n"
+
+    def test_engine_native_is_a_hard_failure_when_missing(self, tmp_path):
+        """Asking for the one engine that is not there must not silently swap."""
+        src = self._doc(tmp_path)
+        env = dict(os.environ, C3PO_NATIVE="/nonexistent/c3po-native")
+        proc = run_raw([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                        "--engine=native"], timeout=120, env=env)
+        text = proc.stdout.decode(errors="replace") + proc.stderr.decode(errors="replace")
+        assert proc.returncode == 2
+        assert "no c3po-native binary was found" in text
+
+    def test_engine_python_works_when_native_is_missing(self, tmp_path):
+        src = self._doc(tmp_path)
+        env = dict(os.environ, C3PO_NATIVE="/nonexistent/c3po-native")
+        proc = run([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                    "--engine=python"], timeout=120, env=env)
+        assert proc.returncode == 0
+        assert (tmp_path / "o.txt").read_bytes() == b"a\n\nsec\n\nb\n"
+
+    def test_a_pinned_native_binary_is_used(self, tmp_path):
+        env = dict(os.environ, C3PO_NATIVE=NATIVE)
+        src = self._doc(tmp_path)
+        proc = run([python_bin(), C3PO, str(src), str(tmp_path / "o.txt"),
+                    "--engine=auto"], timeout=120, env=env)
+        text = proc.stdout.decode(errors="replace") + proc.stderr.decode(errors="replace")
+        assert proc.returncode == 0, text
+        assert "native" in text

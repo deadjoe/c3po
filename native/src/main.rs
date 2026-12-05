@@ -201,7 +201,12 @@ fn main() -> ExitCode {
         "drop" => false,
         "keep" | "keep-blank" => true,
         other => {
-            eprintln!("error: --blank-lines must be 'drop' or 'keep', got '{other}'");
+            // The message has to name every accepted value. It used to say
+            // "'drop' or 'keep'" while this match also accepted "keep-blank",
+            // so a caller who got this error was told about a two value choice
+            // when three values work. The Python path has the same check and
+            // now the same wording.
+            eprintln!("error: --blank-lines must be 'drop', 'keep' or 'keep-blank', got '{other}'");
             return ExitCode::from(2);
         }
     };

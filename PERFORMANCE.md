@@ -356,6 +356,62 @@ The equality is pinned by tests so it cannot change silently:
 
 ---
 
+## 4a. `menu_items` was measured, and it is mostly collateral damage
+
+`menu_items` collapses a paragraph whose first character is `[` down to the text
+between the brackets. That is what a menu of `[name]` entries wants, and it is
+also what a my.cnf section, a generated info table row and a `[ERROR] ...` log
+line get. Whether the rule earns its keep is an empirical question, so it was
+measured rather than argued:
+
+```
+$ python3 tools/measure_menu_items.py --input mysql-9.2.info
+`menu_items` touches 686 paragraphs and removes 57,486 bytes (0.289% of the file).
+
+  category                 paragraphs        bytes    share
+  menu                            271          985     1.7%
+  config option block             334       38,723    67.4%
+  info table row                   18       10,761    18.7%
+  tagged log line                  33        3,408     5.9%
+  other                            30        3,609     6.3%
+
+  meant to be removed             271          985     1.7%
+  collateral damage               415       56,501    98.3%
+```
+
+So on a real 19 MB MySQL information file the rule deletes 0.289% of the bytes
+and **98.3% of that deletion is not a menu**. Concretely:
+
+| what is deleted | example | becomes |
+|---|---|---|
+| a my.cnf section (334 paragraphs, 38,723 B) | `[mysqld]` / `basedir=E:/mysql` / `datadir=E:/data` | `mysqld` |
+| a generated info table row (18 paragraphs, 10,761 B) | `[None]  1  Number of columns in the table` | `None` |
+| a log or shell line (33 paragraphs, 3,408 B) | `[ERROR] --initialize specified but ...` | `ERROR` |
+| a real menu (271 paragraphs, 985 B) | `[mysql]` / `[mysqld]` / `[client]` | `mysql` |
+
+Even the "real menu" rows are weak: 268 of the 271 are a *single* `[name]`
+line, so the only thing the rule does there is strip the brackets (882 bytes in
+total). There is no corpus in this measurement where `menu_items` removes a
+meaningful amount of genuine menu noise.
+
+**Recommendation: no default change.** Turning the rule off would change the
+output of every existing run for a 0.289% gain, and 98.3% of that gain is
+deleting content the user probably wants. Instead:
+
+- the rule stays on by default, so existing behaviour is preserved;
+- `--rules=all,-menu_items` is the documented way to keep ini sections, table
+  rows and log lines intact, and `--rules=none,menu` keeps only the menu rules;
+- `tools/measure_menu_items.py` re-derives the number on any other corpus, and
+  prints its own recommendation from the measured share rather than a fixed
+  sentence.
+
+`TestMenuItemsRule` pins the classifier (a menu is recognised, config blocks /
+table rows / log lines are not), pins that only paragraphs *starting* with `[`
+are touched, and pins that the recommendation is computed - on a document that
+is only menus the script must report 0.0% collateral.
+
+---
+
 ## 5. How equivalence is proven
 
 `tools/oracle.py` is an executable, independent, byte level specification of
@@ -466,6 +522,9 @@ python3 tools/benchmark.py --input big-512.info --rounds 3 --skip-legacy
 python3 tools/measure_legacy_costs.py                # chunk trim loss
 python3 tools/measure_legacy_costs.py --with-menu   # dead md5 pass
 python3 tools/measure_legacy_costs.py --per-rule    # per rule table
+
+# what `menu_items` actually deletes (section 4a)
+python3 tools/measure_menu_items.py --input mysql-9.2.info
 
 # large synthetic inputs
 python3 tools/gen_big.py --mb 512 --out /tmp/big-512.info

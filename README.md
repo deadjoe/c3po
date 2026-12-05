@@ -74,7 +74,11 @@ specific build.
 
 - `--engine=auto|python|native`: Engine selection (default: `auto`)
 - `--rules=SPEC`: Rules to apply. `all`, `none`, or a comma separated list such
-  as `headers,separator` or `all,-menu`
+  as `headers,separator` or `all,-menu`. On `.info` and log corpora
+  `--rules=all,-menu_items` is usually what you want: measured on a 19 MB MySQL
+  information file, 98.3% of what `menu_items` deletes is a my.cnf section, a
+  generated table row or an `[ERROR] ...` log line rather than a menu
+  (`python3 tools/measure_menu_items.py`)
 - `--blank-lines=drop|keep`: `drop` (default) removes a removed line completely,
   `keep` reproduces the legacy behaviour of leaving the blank line behind
 - `--no-verify`: Skip content validation

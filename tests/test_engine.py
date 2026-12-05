@@ -763,3 +763,92 @@ def _number(text: str, label: str) -> int:
             if match:
                 return int(match.group(1).replace(",", ""))
     raise AssertionError(f"no number found for {label!r} in:\n{text}")
+
+
+# --------------------------------------------------------------------------
+# menu_items: measured, not assumed
+# --------------------------------------------------------------------------
+
+MENU_ITEMS = os.path.join(REPO, "tools", "measure_menu_items.py")
+
+
+class TestMenuItemsRule:
+    """`menu_items` collapses any paragraph starting with `[` to its name.
+
+    That is right for a menu of `[name]` entries and wrong for a my.cnf section,
+    a generated info table row or a `[ERROR] ...` log line. `tools/measure_
+    menu_items.py` classifies every paragraph the rule touches so the trade off
+    is a measurement rather than an opinion.
+    """
+
+    def test_a_real_menu_is_recognised(self):
+        """A paragraph of only `[name]` lines is the case the rule targets."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("measure_menu_items", MENU_ITEMS)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.classify(b"[mysql]\n[mysqld]\n[client]") == "menu"
+        assert module.classify(b"  [ndbd]  \n\t[ndbd default]\t") == "menu"
+
+    def test_config_blocks_and_log_lines_are_not_menus(self):
+        """The collateral categories must be told apart from a menu."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("measure_menu_items", MENU_ITEMS)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.classify(
+            b"[mysqld]\n# comment\nbasedir=E:/mysql\ndatadir=E:/data") == \
+            "config option block"
+        assert module.classify(
+            b"[None]                 1    Number of columns in the table") == \
+            "info table row"
+        assert module.classify(
+            b"[ERROR] --initialize specified but the data dir exists.") == \
+            "tagged log line"
+
+    def test_the_rule_only_touches_paragraphs_starting_with_a_bracket(self):
+        """No paragraph whose first byte is not `[` may be changed."""
+        data = (b"plain paragraph\n\n[mysqld]\nbasedir=/x\n\n"
+                b"another plain one\n\n[ERROR] boom\n")
+        out = oracle_convert(data, spec="menu_items")
+        assert out == b"plain paragraph\n\nmysqld\n\nanother plain one\n\nERROR"
+
+    def test_a_bracket_inside_a_paragraph_is_not_a_menu_item(self):
+        """The mid paragraph case must stay verbatim.
+
+        `[foo] bar baz` on its own line inside a paragraph is not a menu entry;
+        only a paragraph that *starts* with `[` is.
+        """
+        out = oracle_convert(b"a\n[foo] bar baz\nc\n", spec="menu_items")
+        assert out == b"a\n[foo] bar baz\nc\n"
+
+    def test_the_recommendation_is_derived_not_hard_coded(self, tmp_path):
+        """The script must state a recommendation backed by its own numbers.
+
+        On a document that is *only* menus the collateral share must be zero and
+        the script must say the rule behaves as documented. That is the control
+        case: it proves the recommendation follows from the measurement instead
+        of being a fixed sentence.
+        """
+        path = tmp_path / "menus.info"
+        path.write_bytes(b"[mysql]\n[mysqld]\n[client]\n\n[ndbd]\n[ndbd default]\n")
+        proc = run([python_bin(), MENU_ITEMS, "--input", str(path)], timeout=300)
+        text = proc.stdout.decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "only 0.0% of the deletion is collateral" in text
+
+    def test_collateral_damage_is_reported_on_a_mixed_document(self, tmp_path):
+        """A document that is mostly config must be reported as such."""
+        path = tmp_path / "mixed.info"
+        path.write_bytes(
+            b"[mysqld]\nbasedir=E:/mysql\ndatadir=E:/data\n\n"
+            b"[None]                 1    Number of columns\n\n"
+            b"[ERROR] boom\n\n"
+            b"[mysql]\n[client]\n")
+        proc = run([python_bin(), MENU_ITEMS, "--input", str(path)], timeout=300)
+        text = proc.stdout.decode("utf-8", "replace")
+        assert proc.returncode == 0, text
+        assert "collateral damage" in text
+        assert "--rules=all,-menu_items" in text

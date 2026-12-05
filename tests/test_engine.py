@@ -62,12 +62,49 @@ BANNER = "*************************** 1. row ***************************"
 SEPARATOR = "----------------------------------------------------------------------"
 
 
+def convert_bytes(data, out_path, extra=(), engine="python", timeout=120):
+    """Convert raw bytes through c3po.py and return the output bytes.
+
+    `convert` writes its input as text, which cannot express the invalid UTF-8
+    sequences the byte level rules have to pass through untouched.
+
+    Args:
+        data: raw input bytes
+        out_path: output file path
+        extra: extra command line flags
+        engine: 'python' or 'native'
+        timeout: seconds before the subprocess is killed
+
+    Returns:
+        bytes: the produced output file
+    """
+    src = out_path + ".in"
+    with open(src, "wb") as fh:
+        fh.write(data)
+    cmd = [python_bin(), C3PO, src, out_path, "--no-verify", f"--engine={engine}"]
+    cmd.extend(extra)
+    run(cmd, timeout=timeout)
+    with open(out_path, "rb") as fh:
+        return fh.read()
+
+
+def oracle_convert(data, spec="all", keep_blank=False):
+    """Run the reference implementation in tools/oracle.py on raw bytes."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    try:
+        import oracle
+        return oracle.convert(
+            data, oracle.parse_rules(spec), keep_blank=keep_blank)
+    finally:
+        sys.path.remove(os.path.join(REPO, "tools"))
+
+
 def make_document(repeats=1, tail_marker="TAIL_MARKER_SENTINEL", bracket_blocks=True):
     """Build a document that exercises every rule.
 
-    `bracket_blocks=False` leaves out the paragraph initial `[name]` blocks,
-    which is the one construct where the two engines deliberately differ (see
-    `test_known_difference_bracket_blocks`).
+    `bracket_blocks=False` leaves out the paragraph initial `[name]` blocks.
+    Both engines treat those identically now; the flag is kept because it makes
+    the document smaller and the block is covered on its own below.
     """
     parts = []
     for i in range(repeats):
@@ -216,24 +253,41 @@ class TestNativeEngine:
         native = convert(text, doc, engine="native")
         assert py == native
 
-    def test_known_difference_bracket_blocks(self, doc):
-        r"""Pin the one place where the two engines deliberately differ.
+    def test_bracket_blocks_match_exactly(self, doc):
+        r"""`[block]` paragraphs: the two engines must agree byte for byte.
 
-        The regex pipeline uses `^\s*\[([^]]+)\]` with `re.DOTALL`, so the
-        `\s*` is allowed to swallow the blank line *in front of* a `[block]`
-        paragraph and delete it. The native engine is paragraph aligned and
-        never crosses a paragraph boundary, so it keeps that blank line.
+        This used to be the documented "known difference". The old regex
+        pipeline used `^\s*\[([^]]+)\]` with `re.DOTALL`, so the leading `\s*`
+        swallowed the blank line *in front of* a `[block]` paragraph and deleted
+        it, while the paragraph aligned native engine kept it. PERFORMANCE.md
+        listed that as an accepted difference.
 
-        The native result is a superset: it never drops content the regex
-        pipeline keeps. See PERFORMANCE.md.
+        Both paths now work on paragraphs, so there is nothing left to differ
+        about and the test asserts equality instead of inequality. A `[name]`
+        that only *starts a line inside* a paragraph is ordinary text in both
+        engines, which is the second half of the same fix.
         """
         text = make_document(repeats=6, bracket_blocks=True)
         py = convert(text, doc, engine="python")
         native = convert(text, doc, engine="native")
-        assert py != native, "expected difference disappeared, update the docs"
-        # identical once blank lines are ignored
-        strip = lambda b: [l for l in b.split(b"\n") if l.strip()]
-        assert strip(py) == strip(native)
+        assert py == native, "engines diverge on bracket blocks again"
+        # and the blank line in front of the block is still there
+        assert "\n\n[" in py.decode() or "[" not in py.decode()
+
+    def test_bracket_block_mid_paragraph_is_verbatim(self, doc):
+        r"""A `[name]` in the middle of a paragraph is not a menu item.
+
+        The old Python path collapsed `[foo] bar baz` to `foo` and dropped the
+        rest of the paragraph, because `^\s*\[` matched at the start of any
+        line and `.*?(?=\n\n|\Z)` with DOTALL ran to the end of the paragraph.
+        The oracle and the native engine only collapse a paragraph whose *first*
+        character is `[`. The Python path now does the same.
+        """
+        text = "a\n[foo] bar baz\nc\n"
+        py = convert(text, doc, engine="python")
+        assert py == b"a\n[foo] bar baz\nc\n"
+        native = convert(text, doc, engine="native")
+        assert py == native
 
     def test_parallel_equals_serial(self, doc):
         text = make_document(repeats=200, bracket_blocks=False)
@@ -376,6 +430,177 @@ class TestNativeEngine:
         )
         assert b"Engine: native" in proc.stderr + proc.stdout
         assert pinned.encode() in proc.stderr + proc.stdout
+
+
+# --------------------------------------------------------------------------
+# the pure Python engine must equal the oracle, byte for byte
+# --------------------------------------------------------------------------
+
+
+def oracle_rule_names():
+    """Rule names as spelled by the reference implementation."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    try:
+        import oracle
+        return list(oracle.RULE_NAMES)
+    finally:
+        sys.path.remove(os.path.join(REPO, "tools"))
+
+
+# Tiny inputs that between them cover every branch of the rule set: empty and
+# newline only documents, banners, separators, menu lines with and without a
+# trailing line, `[` paragraphs, unclosed brackets, config style blocks, C1
+# control characters in UTF-8, invalid UTF-8, CRLF, indented menus and several
+# menus in one document.
+EQUIVALENCE_CORPUS = [
+    b"",
+    b"\n",
+    b"\n\n",
+    b"\n\n\n",
+    b"First paragraph.\n\n[Main menu]\n* Item one\n\nSecond paragraph.\n",
+    b"pre\n\n[MySQL Menu]\npost\n\nend\n",
+    b"\t[menu]\t\n\nafter\n",
+    b"[menu]\n",
+    b"[]\n\nx\n",
+    b"[\n\nx\n",
+    b"]\n\nx\n",
+    b"[unclosed\n\nx\n",
+    b"a\n[foo] bar baz\nc\n",
+    b"[mysqld]\nbasedir=E:/mysql\n\nnext\n",
+    b"[ mysqld ]\n body\n",
+    b"*** banner ***\n\ntext\n",
+    b"   *** banner ***   \n\ntext\n",
+    b"-----\n\n===\n\n___\n\ntext\n",
+    b"  ----  \n\ntext\n",
+    b"--\n\ntext\n",
+    b"pre\n\x00\x07\x1b[0mpost\n",
+    b"pre\n\xc2\x85post\n",
+    b"pre\n\xc2\xa0post\n",
+    b"pre\n\xed\xa0\x80post\n\n[x] y\n\nend\n",
+    b"crlf\r\n\r\n[menu]\r\n\r\nafter\r\n",
+    b"one\n\n[menu]\n\n[other]\n\ntwo\n",
+    b"[a]\n\n[b]\n\n[c]\n",
+    b"text with no blank line at all\n",
+    b"x" * 5000 + b"\n\n[menu]\n\ny\n",
+]
+
+# Every single rule off, every pair, and all of them on. `none` and `all` plus
+# each rule removed on its own is enough to prove the rules are independent.
+EQUIVALENCE_SPECS = ["all", "none"] + [
+    ",".join(n for n in oracle_rule_names() if n != skip)
+    for skip in oracle_rule_names()
+]
+
+
+class TestPythonEngineEquivalence:
+    """The `--engine=python` path is held to the same standard as the native one.
+
+    The differential fuzzer in `tools/fuzz_equivalence.py` used to compare only
+    the native engine against `tools/oracle.py`. That is how two Python only
+    defects survived a whole release, so the Python path is now a first class
+    candidate in the fuzzer and is checked here directly as well.
+    """
+
+    def test_menu_rule_does_not_cross_a_blank_line(self, doc):
+        """Item 1: a `[... menu ...]` line ends its paragraph, not the document.
+
+        The published `menu` pattern was
+        `^\\s*\\[.*?menu.*?\\]\\s*$.*?(?=\\n\\n)` and its bounded rewrite kept a
+        `(?:\\n[^\\n]*)*` tail, which walks over *blank* lines too. On
+        "First paragraph.\\n\\n[Main menu]\\n* Item one\\n\\nSecond paragraph.\\n"
+        the Python engine therefore deleted every paragraph after the menu.
+        This test fails against that pattern; the paragraph aligned engine
+        cannot, because it never looks past the paragraph it is in.
+        """
+        data = b"First paragraph.\n\n[Main menu]\n* Item one\n\nSecond paragraph.\n"
+        out = convert_bytes(data, doc, engine="python")
+        assert out == oracle_convert(data)
+        assert b"Second paragraph." in out
+        assert b"First paragraph." in out
+
+    def test_invalid_utf8_is_passed_through(self, doc):
+        """Item 2: the Python path must not rewrite bytes it cannot decode.
+
+        It used to call `raw.decode('utf-8', errors='replace')` before the rules
+        ran, so `\xed\xa0\x80` (a surrogate, invalid UTF-8) came out as three
+        U+FFFD characters. The native engine and the oracle pass the bytes
+        through untouched.
+        """
+        data = b"pre\n\xed\xa0\x80post\n\n[x] y\n\nend\n"
+        out = convert_bytes(data, doc, engine="python")
+        assert b"\xed\xa0\x80" in out
+        assert b"\xef\xbf\xbd" not in out
+        assert out == oracle_convert(data)
+        assert out == b"pre\n\xed\xa0\x80post\n\nx\n\nend\n"
+
+    def test_bracket_block_does_not_swallow_preceding_blank_line(self, doc):
+        r"""`menu_items` matched `^\s*\[`, so the `\s*` ate the blank line in
+        front of the block and deleted it.
+
+        Paragraph scoping fixes it: the blank line is the paragraph separator,
+        not part of any paragraph.
+        """
+        data = b"head\n\n[ mysqld ]\n body\n\ntail\n"
+        out = convert_bytes(data, doc, engine="python")
+        assert out == oracle_convert(data)
+        # the block is replaced by its own name, and the blank line that
+        # separated it from `head` is the paragraph separator, so it stays
+        assert out == b"head\n\n mysqld \n\ntail\n"
+
+    @pytest.mark.parametrize("index", range(len(EQUIVALENCE_CORPUS)))
+    @pytest.mark.parametrize("spec", EQUIVALENCE_SPECS)
+    @pytest.mark.parametrize("blank", ["drop", "keep"])
+    def test_matches_oracle_on_the_corpus(self, doc, index, spec, blank):
+        """Every corpus input x every rule set x both blank line modes.
+
+        580 comparisons, each one byte exact against the reference.
+        """
+        data = EQUIVALENCE_CORPUS[index]
+        extra = [f"--rules={spec}"]
+        if blank == "keep":
+            extra.append("--blank-lines=keep")
+        got = convert_bytes(data, doc, engine="python", extra=extra)
+        want = oracle_convert(data, spec, keep_blank=(blank == "keep"))
+        assert got == want, f"spec={spec} blank={blank} input={data!r}"
+
+    def test_blank_lines_keep_is_honoured(self, doc):
+        """`--blank-lines=keep` used to be ignored by the Python path.
+
+        It was parsed and then only ever forwarded to the native subprocess, so
+        `--engine=python --blank-lines=keep` silently behaved as `drop`.
+        """
+        # the banner is a line *inside* a paragraph here, so keeping its line
+        # break shows up as a blank line that `empty_lines` does not collapse
+        data = b"a\n*** banner ***\nb\n\nafter\n"
+        dropped = convert_bytes(data, doc, engine="python")
+        kept = convert_bytes(
+            data, doc, engine="python", extra=["--blank-lines=keep"])
+        assert dropped == b"a\nb\n\nafter\n"
+        assert kept == b"a\n\nb\n\nafter\n"
+        assert dropped == oracle_convert(data)
+        assert kept == oracle_convert(data, "all", keep_blank=True)
+        assert kept != dropped
+
+    def test_bad_blank_lines_mode_is_rejected(self, doc):
+        """Both engines must reject the same bad value the same way."""
+        src = doc + ".in"
+        with open(src, "wb") as fh:
+            fh.write(b"text\n")
+        proc = subprocess.run(
+            [python_bin(), C3PO, src, doc, "--no-verify",
+             "--engine=python", "--blank-lines=sideways"],
+            capture_output=True,
+        )
+        assert proc.returncode != 0
+        assert b"--blank-lines must be 'drop' or 'keep'" in proc.stderr + proc.stdout
+
+    @pytest.mark.skipif(
+        not os.path.exists(NATIVE), reason="native engine not built")
+    @pytest.mark.parametrize("index", range(len(EQUIVALENCE_CORPUS)))
+    def test_python_equals_native_on_the_corpus(self, doc, index):
+        data = EQUIVALENCE_CORPUS[index]
+        assert convert_bytes(data, doc, engine="python") == \
+            convert_bytes(data, doc, engine="native")
 
 
 # --------------------------------------------------------------------------

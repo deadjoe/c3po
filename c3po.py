@@ -7,14 +7,22 @@ Features:
 - Content validation to ensure conversion quality
 - Support for parallel processing of large files
 
-Usage: python c3po.py input_file.info output_file.txt [--no-verify] [--workers=N] [--debug] [--log=LEVEL] [--enable-semantic-markers]
+Usage: python c3po.py input_file.info output_file.txt [options]
 
 Arguments:
-  --no-verify: Skip content validation
-  --workers=N: Set number of worker threads
-  --debug: Enable debug mode
-  --log=LEVEL: Set log level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
-  --enable-semantic-markers: Enable semantic marking feature
+  --no-verify:                 Skip content validation
+  --workers=N:                 Set number of worker threads
+  --debug:                     Enable debug mode
+  --log=LEVEL:                 Set log level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+  --enable-semantic-markers:   Enable semantic marking feature (pure Python only)
+  --engine=MODE:               auto (default) | native | python
+  --rules=SPEC:                Comma separated rules, or 'all' or 'none'.
+                               Rules: control_chars, empty_lines, headers,
+                               menu, menu_items, separator
+  --blank-lines=MODE:          drop (default) | keep - what to do with the
+                               newline of a removed banner/separator line
+  --stats:                     Print per rule removal statistics
+  --stats-json=PATH:           Write statistics as JSON
 """
 
 import os
@@ -28,6 +36,7 @@ import shutil
 import subprocess
 import concurrent.futures
 import traceback
+import json
 from collections import defaultdict
 import math
 
@@ -96,6 +105,205 @@ def parse_rule_spec(spec):
                 raise ValueError(f"unknown rule '{part}'")
             enabled.add(part)
     return enabled
+
+
+# ---------------------------------------------------------------------------
+# Byte level rule engine
+# ---------------------------------------------------------------------------
+#
+# The rules are defined *per paragraph* over raw bytes (see tools/oracle.py,
+# which is the executable specification of that definition). Two properties of
+# that definition cannot be expressed by the whole-file regexes this script
+# used to run, so the Python path now applies them the same way:
+#
+#   * a paragraph is a run of text between two blank lines, and every line
+#     based rule stops at the paragraph boundary. Applying them document wide
+#     let `menu` swallow every paragraph after the one it matched in (the
+#     regression test in tests/test_engine.py pins this down).
+#   * the rules never decode. `str.decode(errors='replace')` rewrites invalid
+#     UTF-8 into U+FFFD, which silently corrupts input that the native engine
+#     passes through byte for byte. Working on bytes keeps the two in sync.
+#
+# The patterns below are byte patterns whose *scope* is one paragraph. They are
+# deliberately not `re.MULTILINE` document patterns any more.
+
+# Horizontal whitespace. `\n` is excluded so a pattern anchored with `^` can
+# never step over a line break.
+_LWS = rb"[ \t\r\x0b\x0c]"
+# Every whitespace character, used for the strip() that precedes `menu_items`.
+_WS = b" \t\n\r\x0b\x0c"
+
+BYTE_RULE_PATTERNS = {
+    # `***...***` anywhere on the line, the line itself is removed. The
+    # trailing `(\n?)` captures the line break so `--blank-lines=keep` can put
+    # it back instead of deleting the whole line.
+    'headers': re.compile(
+        rb"(?m)^" + _LWS + rb"*\*{3}[^\n]*\*{3}[^\n]*(\n?)"
+    ),
+    # A line made only of `-`, `=` and `_` (at least three of them). The look
+    # ahead is what keeps `--- text` from matching: the separator has to fill
+    # the line.
+    'separator': re.compile(
+        rb"(?m)^(?=" + _LWS + rb"*[-=_]{3,}" + _LWS + rb"*(?:\n|$))"
+        + _LWS + rb"*[-=_]{3,}" + _LWS + rb"*(\n?)"
+    ),
+    # `[...menu...]` on a line of its own. Unlike the old document wide
+    # pattern this stops at the end of the line, it never consumes the rest of
+    # the paragraph; the paragraph is truncated at this point by the caller.
+    'menu': re.compile(
+        rb"(?m)^" + _LWS + rb"*\[[^\n]*menu[^\n]*\]" + _LWS + rb"*(?=\n|$)"
+    ),
+    # `menu_items` has no pattern: it is decided per paragraph in
+    # `_clean_paragraph`, because the oracle tests whether the *whole*
+    # paragraph starts with `[`.
+    'menu_items': None,
+    # C0 controls except \t \n \r, DEL, and the C1 block when it arrives as
+    # UTF-8 (0xC2 0x80-0x9F).
+    'control_chars': re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\xc2[\x80-\x9f]"),
+    # Three or more line breaks become exactly two.
+    'empty_lines': re.compile(rb"\n{3,}"),
+}
+
+
+def _enabled_rules(rules):
+    """Normalise a rule argument to a set of names, or None for "all".
+
+    `parse_rule_spec` hands back a set (or None). `oracle.parse_rules` hands
+    back a dict of booleans, and the tests compare the two paths against each
+    other, so both spellings are accepted here.
+
+    Args:
+        rules: None, a set of names, or a {name: bool} mapping
+
+    Returns:
+        set or None: enabled rule names, or None for "all of them"
+    """
+    if rules is None:
+        return None
+    if isinstance(rules, dict):
+        return {name for name, on in rules.items() if on}
+    return set(rules)
+
+
+def _bump(stats, key, amount=1):
+    """Add to a per rule counter, when the caller asked for one"""
+    if stats is not None:
+        stats[key] = stats.get(key, 0) + amount
+
+
+def _clean_paragraph(par, rules, keep_blank_lines=False, stats=None):
+    """Apply the line scoped rules to one paragraph.
+
+    Mirrors oracle.clean_paragraph: header/separator/menu lines are removed
+    (optionally keeping their line break), a `menu` line also ends the
+    paragraph, and a paragraph that starts with `[name]` is replaced by the
+    name itself.
+
+    Args:
+        par: paragraph bytes, without the surrounding blank lines
+        rules: set of enabled rule names, or None for all of them
+        keep_blank_lines: keep the line break of a removed line
+        stats: optional dict, filled with the number of removals per rule
+
+    Returns:
+        bytes: the cleaned paragraph
+    """
+    if not par:
+        return par
+    active = _enabled_rules(rules)
+    # The line rules only run when one of them is enabled; that matches the
+    # oracle, which skips the whole loop otherwise.
+    if active is None or active & {'headers', 'separator', 'menu'}:
+        enabled = active if active is not None else frozenset(BYTE_RULE_PATTERNS)
+        # `--blank-lines=keep` puts the line break of a removed line back.
+        replacement = rb"\1" if keep_blank_lines else b""
+        if 'menu' in enabled:
+            # A menu line ends the paragraph: everything from it onwards goes.
+            # Truncating at the start of the line is what stops the rule from
+            # eating the paragraphs that follow; the line break in front of the
+            # menu line belongs to the line before it and stays, exactly as the
+            # oracle's per line loop leaves it.
+            cut = BYTE_RULE_PATTERNS['menu'].search(par)
+            if cut is not None:
+                par = par[:cut.start()]
+                _bump(stats, 'menu')
+        if 'headers' in enabled:
+            par, removed = BYTE_RULE_PATTERNS['headers'].subn(replacement, par)
+            _bump(stats, 'headers', removed)
+        if 'separator' in enabled:
+            par, removed = BYTE_RULE_PATTERNS['separator'].subn(replacement, par)
+            _bump(stats, 'separator', removed)
+    if active is None or 'menu_items' in active:
+        # The *paragraph* has to start with `[`; a `[name]` that only starts a
+        # line inside a longer paragraph is ordinary text.
+        stripped = par.strip(_WS)
+        if stripped.startswith(b"["):
+            end = stripped.find(b"]", 1)
+            if end > 1:
+                par = stripped[1:end]
+                _bump(stats, 'menu_items')
+    return par
+
+
+def clean_bytes(data, rules=None, keep_blank_lines=False, stats=None):
+    """Clean raw bytes paragraph by paragraph.
+
+    Byte for byte identical to oracle.convert(data, rules, keep_blank).
+
+    Args:
+        data: raw bytes
+        rules: set of enabled rule names, or None for all of them
+        keep_blank_lines: keep the line break of a removed line
+        stats: optional dict, filled with the number of removals per rule
+
+    Returns:
+        bytes: cleaned data
+    """
+    if not data:
+        return data
+    active = _enabled_rules(rules)
+    # Splitting on the blank line is what scopes every rule. A document that
+    # holds no blank line at all is a single paragraph and takes the same path.
+    if active is None or active & {
+            'headers', 'separator', 'menu', 'menu_items'}:
+        paragraphs = data.split(b"\n\n")
+        if len(paragraphs) > 1:
+            data = b"\n\n".join(
+                _clean_paragraph(par, rules, keep_blank_lines, stats)
+                for par in paragraphs
+            )
+        else:
+            data = _clean_paragraph(
+                paragraphs[0], rules, keep_blank_lines, stats)
+    # Document wide rules. Both are safe across a paragraph boundary: neither
+    # of them can pair a byte from one paragraph with one from the next, so
+    # running them once here matches running them per paragraph.
+    if active is None or 'control_chars' in active:
+        data, removed = BYTE_RULE_PATTERNS['control_chars'].subn(b'', data)
+        _bump(stats, 'control_chars', removed)
+    return data
+
+
+def collapse_blank_lines(data, stats=None):
+    """Turn runs of three or more line breaks into exactly two.
+
+    Kept apart from `clean_bytes` because it has to run once over the whole
+    document: a run of line breaks can straddle the boundary between two
+    parallel ranges, so doing it per range would leave some runs uncollapsed.
+    That is also what the oracle does (oracle._collapse_blank_lines).
+
+    Args:
+        data: raw bytes
+        stats: optional dict, filled with the number of removals
+
+    Returns:
+        bytes: data with every run of blank lines limited to one blank line
+    """
+    if not data:
+        return data
+    data, removed = BYTE_RULE_PATTERNS['empty_lines'].subn(b"\n\n", data)
+    _bump(stats, 'empty_lines', removed)
+    return data
 
 
 def _decode(raw):
@@ -198,37 +406,11 @@ class ConfigManager:
         if config_file and os.path.exists(config_file):
             self._load_config_file(config_file)
         
-        # regular expression patterns
-        self.regex_patterns = {
-            # file header information
-            'headers': re.compile(r'^\s*\*{3}.*?\*{3}\s*$', re.MULTILINE),
-
-            # separator
-            'separator': re.compile(r'^\s*[-=_]{3,}\s*$', re.MULTILINE),
-
-            # menu area
-            #
-            # Bounded rewrite of the original `^\s*\[.*?menu.*?\]\s*$.*?(?=
-            # \n\n)`. The original used `.` with re.DOTALL, so a single `[`
-            # could swallow the rest of the document (measured: one 12.6 MB
-            # match on a 19 MB file) and the search cost was quadratic. The
-            # replacement keeps the intent - drop a bracketed `[...menu...]`
-            # header line together with the block below it - but the match can
-            # never leave its own paragraph, which makes it linear time.
-            'menu': re.compile(
-                r'^[^\S\n]*\[[^\n]*?menu[^\n]*?\][^\S\n]*(?:\n[^\n]*)*',
-                re.MULTILINE,
-            ),
-
-            # menu items - preserve item names
-            'menu_items': re.compile(r'^\s*\[([^]]+)\].*?(?=\n\n|\Z)', re.MULTILINE | re.DOTALL),
-
-            # control characters
-            'control_chars': re.compile(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]'),
-
-            # empty line normalization
-            'empty_lines': re.compile(r'\n{3,}'),
-        }
+        # The cleaning rules. These are the byte patterns defined at module
+        # level (see "Byte level rule engine" above); they are kept here so that
+        # `get_pattern` keeps working, and they are the single source of truth
+        # shared by every code path in this script.
+        self.byte_patterns = BYTE_RULE_PATTERNS
         
         # SQL keywords - used to identify code blocks
         self.sql_keywords = [
@@ -316,23 +498,24 @@ class ConfigManager:
             return False
     
     def get_pattern(self, key):
-        """Get regular expression pattern
+        """Get the compiled byte pattern of one rule
         
         Args:
             key: pattern key name
             
         Returns:
-            regular expression patterns
+            compiled byte pattern, or None (for `menu_items`, which is decided
+            per paragraph in `clean_bytes` rather than by a pattern)
         """
-        return self.regex_patterns.get(key)
+        return self.byte_patterns.get(key)
     
     def get_all_patterns(self):
-        """Get all regular expression patterns
+        """Get all compiled byte patterns
         
         Returns:
-            dictionary of all regular expression patterns
+            dictionary of all rule patterns
         """
-        return self.regex_patterns
+        return self.byte_patterns
     
     def get_semantic_marker(self, key):
         """Get semantic marker
@@ -821,76 +1004,55 @@ class TextProcessor:
         self.config = config_manager
         self.log = log_manager
     
-    def process_chunk(self, chunk, patterns, is_first_chunk=False, is_last_chunk=False):
+    def process_chunk(self, chunk, rules=None, keep_blank_lines=False, stats=None):
         """Process a single paragraph aligned range, used for parallel processing
 
         Args:
-            chunk: text range to process (paragraph aligned, see FileHandler.plan_ranges)
-            patterns: list of regular expression patterns to apply
-            is_first_chunk: whether it is the first chunk (kept for compatibility)
-            is_last_chunk: whether it is the last chunk (kept for compatibility)
+            chunk: byte range to process (paragraph aligned, see
+                FileHandler.plan_ranges)
+            rules: set of enabled rule names, or None for all of them
+            keep_blank_lines: keep the line break of a removed line
+            stats: optional dict, filled with the number of removals per rule
 
         Returns:
-            tuple: (processed content, replacement count)
+            tuple: (processed bytes, replacement count)
         """
-        content = chunk
-        replaced_count = 0
-
         # No trimming here on purpose: ranges are paragraph aligned by
         # construction, and the previous "trim to complete paragraphs" step
         # silently dropped the partial paragraph at both ends of every middle
         # chunk (measured: 2.2 MB of a 19 MB document disappeared).
         #
-        # `subn` also replaces the old finditer + sub pair, which used to walk
-        # every match twice.
-        for pattern_key in patterns:
-            pattern = self.config.get_pattern(pattern_key)
-            if pattern_key == 'menu_items':
-                # Special handling for menu items, preserve item names
-                content, count = pattern.subn(r'\1', content)
-            else:
-                content, count = pattern.subn('', content)
-            replaced_count += count
+        # `empty_lines` is deliberately *not* applied here. It runs once over
+        # the merged document, because a run of line breaks can straddle the
+        # seam between two ranges.
+        content = clean_bytes(chunk, rules, keep_blank_lines, stats)
+        replaced_count = sum(stats.values()) if stats else 0
 
         self.log.debug(f"Chunk processing completed, removed {replaced_count} items")
         return content, replaced_count
 
-    def process_format_markers(self, content, pattern_desc, tqdm_available=False):
+    def process_format_markers(self, content, rules=None, keep_blank_lines=False,
+                               stats=None):
         """Process format markers
         
         Args:
-            content: text content to process
-            pattern_desc: list of pattern descriptions to apply, in the format [(description, pattern key name), ...]
-            tqdm_available: whether tqdm library is available
+            content: byte content to process
+            rules: set of enabled rule names, or None for all of them
+            keep_blank_lines: keep the line break of a removed line
+            stats: optional dict, filled with the number of removals per rule
         
         Returns:
-            tuple: (processed content, replacement count)
+            tuple: (processed bytes, replacement count)
         """
-        # Use dictionary to record summary information of removed content, rather than storing complete content
-        removed_content_hashes = defaultdict(int)
         replaced_count = 0
-        
-        # Process different types of content in order
-        pattern_iter = pattern_desc
-        if tqdm_available:
-            from tqdm import tqdm as tqdm_lib
-            pattern_iter = tqdm_lib(pattern_iter, desc="    Removing format markers")
-        
-        for desc, pattern_key in pattern_iter:
-            if not tqdm_available:
-                self.log.info(f"    Processing {desc}...")
+        for name in sorted(_enabled_rules(rules) or BYTE_RULE_PATTERNS):
+            self.log.debug(f"    Applying rule {name}...")
 
-            pattern = self.config.get_pattern(pattern_key)
-
-            # `subn` counts and replaces in a single pass. The previous
-            # findall + md5 + sub triplet walked the content three times and
-            # hashed every match into a dictionary that was never read.
-            if pattern_key == 'menu_items':
-                # Special handling for menu items, preserve item names
-                content, count = pattern.subn(r'\1', content)
-            else:
-                content, count = pattern.subn('', content)
-            replaced_count += count
+        # One pass over the document, paragraph by paragraph. The previous
+        # implementation ran one whole file regex per rule and hashed every
+        # match into a dictionary that was never read.
+        content = clean_bytes(content, rules, keep_blank_lines, stats)
+        replaced_count = sum(stats.values()) if stats else 0
 
         self.log.info(f"    Total removed format markers: {replaced_count}")
         return content, replaced_count
@@ -1439,7 +1601,7 @@ class Converter:
         # Initialize semantic processor (delayed import to avoid circular dependency)
         self.semantic_processor = None
     
-    def convert(self, input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False, rules=None):
+    def convert(self, input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False, rules=None, keep_blank_lines=False, stats_out=None):
         """Convert info file to plain text, supports large file processing, maintains simple conversion
         
         Args:
@@ -1450,6 +1612,11 @@ class Converter:
             max_workers: maximum number of worker threads
             debug: whether to output debug information
             enable_semantic_markers: whether to enable semantic marking feature (disabled by default)
+            rules: set of enabled rule names, or None for all of them
+            keep_blank_lines: keep the line break of a removed banner/separator
+                line, the `--blank-lines=keep` behaviour
+            stats_out: optional dict, filled with the per rule removal counts
+                and the input/output byte counts
         
         Returns:
             tuple: (success flag, message)
@@ -1497,8 +1664,13 @@ class Converter:
             else:
                 use_chunking = False
 
-            # Which rules are enabled. `None` means "all of them".
+            # `empty_lines` is the one rule that runs over the merged document
+            # instead of per range, because a run of line breaks can straddle a
+            # seam between two ranges.
             skip_empty_line_normalization = rules is not None and 'empty_lines' not in rules
+            
+            # Per rule removal counts, filled in below and reported by --stats
+            merged_stats = {}
             
             self.log.print_progress(f"Reading file: {input_file}", 1, 6)
             
@@ -1510,12 +1682,6 @@ class Converter:
                 # worker count or scheduling order.
                 original_content_samples = {}
                 total_replaced_count = 0
-
-                pattern_keys = [
-                    "headers", "separator", "menu", "menu_items", "control_chars",
-                ]
-                if rules is not None:
-                    pattern_keys = [k for k in pattern_keys if k in rules]
 
                 ranges = self.file.plan_ranges(input_file, chunk_size, max_workers)
                 self.log.info(
@@ -1537,7 +1703,13 @@ class Converter:
                 def process_range(bounds):
                     start, end = bounds
                     raw = self.file.read_range(input_file, start, end)
-                    return self.processor.process_chunk(_decode(raw), pattern_keys)
+                    # Raw bytes in, raw bytes out. Decoding here would rewrite
+                    # invalid UTF-8 into U+FFFD and diverge from the native
+                    # engine, which passes those bytes through untouched.
+                    local_stats = {}
+                    cleaned = self.processor.process_chunk(
+                        raw, rules, keep_blank_lines, local_stats)
+                    return cleaned[0], sum(local_stats.values()), local_stats
 
                 # Create thread pool
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -1562,19 +1734,23 @@ class Converter:
                 self.log.start_progress(len(results), "Merging processing results")
                 processed_chunks = []
                 for i, result in enumerate(results):
-                    processed_chunk, replaced_count = result
+                    processed_chunk, replaced_count, local_stats = result
                     processed_chunks.append(processed_chunk)
                     total_replaced_count += replaced_count
+                    for key, count in local_stats.items():
+                        merged_stats[key] = merged_stats.get(key, 0) + count
                     self.log.update_progress(i + 1)
                 self.log.end_progress()
 
-                content = ''.join(processed_chunks)
+                content = b''.join(processed_chunks)
                 self.log.info(f"    Total removed {total_replaced_count} items")
             
             else:
-                # Small files are processed directly
+                # Small files are processed directly. Read as bytes: the rules
+                # work on bytes, and decoding here would rewrite invalid UTF-8
+                # into U+FFFD instead of passing it through.
                 try:
-                    with self.file.safe_open_file(input_file) as f:
+                    with open(input_file, 'rb') as f:
                         original_content = f.read()
                 except IOError as e:
                     return self.error_handler.handle_error(e, "File reading", fatal=True)
@@ -1585,34 +1761,26 @@ class Converter:
                 
                 self.log.print_progress("Starting format marker processing", 2, 6)
                 
-                # Content processing - first stage: remove format markers
-                pattern_desc = [
-                    ("file header information", 'headers'),
-                    ("separator", 'separator'),
-                    ("menu area", 'menu'),
-                    ("menu items", 'menu_items'),
-                    ("control characters", 'control_chars'),
-                ]
-                if rules is not None:
-                    pattern_desc = [(d, k) for d, k in pattern_desc if k in rules]
-                    if 'empty_lines' not in rules:
-                        skip_empty_line_normalization = True
+                if rules is not None and 'empty_lines' not in rules:
+                    skip_empty_line_normalization = True
                 
                 try:
                     # Process format markers
                     content, replaced_count = self.processor.process_format_markers(
-                        content, pattern_desc, self.processor.get_tqdm_instance() is not None
+                        content, rules, keep_blank_lines, merged_stats
                     )
                 except Exception as e:
                     return self.error_handler.handle_error(e, "Format marker processing", fatal=True)
                 
                 self.log.info(f"    Total removed {replaced_count} format items")
             
-            # Normalize empty lines - a simple formatting that does not significantly modify the content
+            # Normalize empty lines - a simple formatting that does not significantly modify the content.
+            # Once over the whole document, so a run of line breaks that straddles
+            # two range seams is still collapsed.
             self.log.print_progress("Normalizing document format", 3, 6)
             try:
                 if not skip_empty_line_normalization:
-                    content = self.config.get_pattern('empty_lines').sub('\n\n', content)
+                    content = collapse_blank_lines(content, merged_stats)
             except Exception as e:
                 return self.error_handler.handle_error(e, "Empty line normalization", fatal=True)
             
@@ -1625,20 +1793,28 @@ class Converter:
                         from semantic_processor import SemanticProcessor
                         self.semantic_processor = SemanticProcessor(self.config, self.log, self.error_handler)
                     
+                    # The marker pass is text based, so it is the one place that
+                    # decodes. `surrogateescape` rather than `replace`, because
+                    # it round trips: every byte that is not valid UTF-8 comes
+                    # back out unchanged instead of turning into U+FFFD.
+                    text = content.decode('utf-8', errors='surrogateescape')
                     # Determine whether to use chunked processing based on content size
                     max_content_size = self.config.get_config('max_content_size')
-                    if len(content) > max_content_size:
-                        content = self.semantic_processor.process_chunked(content, chunk_size=max_content_size)
+                    if len(text) > max_content_size:
+                        text = self.semantic_processor.process_chunked(text, chunk_size=max_content_size)
                     else:
-                        content = self.semantic_processor.process(content)
+                        text = self.semantic_processor.process(text)
+                    content = text.encode('utf-8', errors='surrogateescape')
                 except Exception as e:
                     self.log.warning(f"Semantic processing error: {str(e)}, using original content")
                     # Semantic processing failure should not interrupt the entire conversion process
             
             self.log.print_progress(f"Saving to: {output_file}", 5, 6)
-            # Save processed text
+            # Save processed bytes. Written in binary mode: the conversion must
+            # not re-encode anything, or invalid UTF-8 in the input would come
+            # out as U+FFFD while the native engine passes it through.
             try:
-                with open(output_file, 'w', encoding='utf-8') as f:
+                with open(output_file, 'wb') as f:
                     f.write(content)
             except IOError as e:
                 return self.error_handler.handle_error(e, "File saving", fatal=True)
@@ -1649,20 +1825,24 @@ class Converter:
                 self.log.print_progress("Performing content integrity verification", 6, 6)
                 
                 try:
+                    # Verification is a heuristic over text, so this is the only
+                    # other place that decodes. The output file has already been
+                    # written, so a decoding choice here cannot change it.
+                    processed_text = content.decode('utf-8', errors='replace')
                     # Improved verification method using multiple statistical indicators
                     if use_chunking:
                         # Large files use sampling verification
                         validation_result = self.validator.validate(
                             original_content_samples,
-                            content,
+                            processed_text,
                             None,
                             file_size,
                         )
                     else:
                         # Small files use complete verification
                         validation_result = self.validator.validate(
-                            original_content_samples['full'],
-                            content,
+                            original_content_samples['full'].decode('utf-8', errors='replace'),
+                            processed_text,
                             None,
                             file_size,
                         )
@@ -1674,6 +1854,16 @@ class Converter:
                     return self.error_handler.handle_error(e, "Content verification", fatal=False, return_value=(False, "Content verification failed, but file processing is complete"))
             else:
                 self.log.print_progress("Skipping content verification", 6, 6)
+            
+            # Report the per rule counts when the caller asked for them. The
+            # native engine has had --stats for a while but the Python path
+            # silently ignored it; both engines now report the same keys.
+            if stats_out is not None:
+                stats_out['input_bytes'] = file_size
+                stats_out['output_bytes'] = len(content)
+                stats_out['rules_detail'] = {
+                    name: merged_stats.get(name, 0) for name in RULE_NAMES
+                }
             
             return True, f"Conversion successful!\n  - Content integrity score: {validation_result[1].split('Content integrity score: ')[1].replace('- ', '  - ') if validation_result else ''}"
             
@@ -1781,7 +1971,7 @@ class Application:
             dict: parsed argument dictionary
         """
         if len(sys.argv) < 3:
-            print("Usage: python c3po.py input_file.info output_file.txt [--no-verify] [--workers=N] [--debug] [--log=LEVEL] [--enable-semantic-markers]")
+            print(__doc__)
             sys.exit(1)
         
         input_file = sys.argv[1]
@@ -1827,6 +2017,13 @@ class Application:
                     return None
             elif arg.startswith('--blank-lines='):
                 blank_lines = arg.split('=', 1)[1]
+                # Validated here as well as in the Rust engine, so both engines
+                # reject the same bad value with the same wording instead of one
+                # of them silently ignoring it.
+                if blank_lines not in ('drop', 'keep', 'keep-blank'):
+                    self.log.error(
+                        f"error: --blank-lines must be 'drop' or 'keep', got '{blank_lines}'")
+                    return None
             elif arg == '--stats':
                 stats = True
             elif arg.startswith('--stats-json='):
@@ -1914,6 +2111,7 @@ class Application:
             sys.exit(code)
 
         # Perform conversion
+        stats_out = {}
         start_time = time.time()
         success, message = self.converter.convert(
             args['input_file'],
@@ -1922,11 +2120,45 @@ class Application:
             max_workers=args['max_workers'],
             debug=args['debug'],
             enable_semantic_markers=args['enable_semantic_markers'],
-            rules=parse_rule_spec(args['rules'])
+            rules=parse_rule_spec(args['rules']),
+            # Same mapping as native/src/main.rs, so `--blank-lines=keep` means
+            # the same thing whichever engine runs.
+            keep_blank_lines=args['blank_lines'] in ('keep', 'keep-blank'),
+            stats_out=stats_out,
         )
         
         # Display results
         elapsed = time.time() - start_time
+        if success and (args['stats'] or args['stats_json']):
+            # Same shape as the native engine's report, so a caller can compare
+            # the two engines without parsing two different formats.
+            detail = stats_out.get('rules_detail', {})
+            input_bytes = stats_out.get('input_bytes', 0)
+            output_bytes = stats_out.get('output_bytes', 0)
+            megabytes_per_second = (
+                input_bytes / 1024 / 1024 / elapsed if elapsed > 0 else 0.0)
+            self.log.info(
+                f"  input: {input_bytes} bytes -> output: {output_bytes} bytes "
+                f"({input_bytes - output_bytes} removed, {elapsed:.4f}s, "
+                f"{megabytes_per_second:.1f} MB/s)")
+            for name in RULE_NAMES:
+                self.log.info(f"  {name}: {detail.get(name, 0)}")
+            if args['stats_json']:
+                payload = {
+                    'input_bytes': input_bytes,
+                    'output_bytes': output_bytes,
+                    'removed_bytes': input_bytes - output_bytes,
+                    'elapsed_seconds': round(elapsed, 6),
+                    'megabytes_per_second': round(megabytes_per_second, 2),
+                    'engine': 'python',
+                    'rules_detail': detail,
+                }
+                try:
+                    with open(args['stats_json'], 'w', encoding='utf-8') as handle:
+                        json.dump(payload, handle, indent=2)
+                        handle.write('\n')
+                except IOError as exc:
+                    self.log.warning(f"Cannot write {args['stats_json']}: {exc}")
         self.log.print_separator()
         if success:
             self.log.success(f"✓ {message}")
@@ -1948,8 +2180,8 @@ error_handler = ErrorHandler(log)
 converter = Converter(config, log, file_handler, processor, validator, error_handler)
 
 # Replace original function call
-def convert_info_to_text_with_progress(input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False, rules=None):
-    return converter.convert(input_file, output_file, verify, chunk_size, max_workers, debug, enable_semantic_markers, rules)
+def convert_info_to_text_with_progress(input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False, rules=None, keep_blank_lines=False):
+    return converter.convert(input_file, output_file, verify, chunk_size, max_workers, debug, enable_semantic_markers, rules, keep_blank_lines)
 
 def main():
     """Main program entry"""

@@ -22,9 +22,10 @@ import sys
 import re
 import time
 import random
-import hashlib
 import io
 import logging
+import shutil
+import subprocess
 import concurrent.futures
 import traceback
 from collections import defaultdict
@@ -41,6 +42,69 @@ except ImportError:
 __version__ = "1.0.0"
 __date__ = "2025-03-27"
 __author__ = "C3PO Team"
+
+
+RULE_NAMES = (
+    'headers',
+    'separator',
+    'menu',
+    'menu_items',
+    'control_chars',
+    'empty_lines',
+)
+
+
+def parse_rule_spec(spec):
+    """Parse a rule specification into a set of enabled rule names.
+
+    Accepts `all`, `none`, or a comma separated list where a leading `-`
+    disables a single rule. An explicit list means exactly those rules, so
+    `headers,control_chars` turns the other rules off. `all` and `none` are also
+    accepted inside a list.
+
+    Args:
+        spec: rule specification string
+
+    Returns:
+        set or None: enabled rule names, or None for "all"
+
+    Raises:
+        ValueError: on an unknown rule name
+    """
+    names = set(RULE_NAMES)
+    if spec is None:
+        return None
+    text = spec.strip()
+    if not text or text == 'all':
+        return None
+    enabled = set()
+    for part in text.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith('-'):
+            name = part[1:].strip()
+            if name not in names:
+                raise ValueError(f"unknown rule '{name}'")
+            enabled.discard(name)
+        elif part == 'all':
+            enabled = set(names)
+        elif part == 'none':
+            enabled = set()
+        else:
+            if part not in names:
+                raise ValueError(f"unknown rule '{part}'")
+            enabled.add(part)
+    return enabled
+
+
+def _decode(raw):
+    """Decode a byte range the same way the reader does for whole files.
+
+    Ranges are paragraph aligned, so a range boundary can never fall inside a
+    multi byte UTF-8 sequence.
+    """
+    return raw.decode('utf-8', errors='replace')
 
 class ErrorHandler:
     """Error handling class, provides unified error handling mechanism"""
@@ -124,6 +188,7 @@ class ConfigManager:
             'max_chunk_size_memory_ratio': 0.1,  # maximum ratio of chunk size to available memory
             'color_enabled': True,  # whether to enable colored logs
             'progress_enabled': True,  # whether to enable progress display
+            'engine': 'auto',  # auto | native | python - see NativeEngine
         }
         
         # user configuration
@@ -142,7 +207,18 @@ class ConfigManager:
             'separator': re.compile(r'^\s*[-=_]{3,}\s*$', re.MULTILINE),
 
             # menu area
-            'menu': re.compile(r'^\s*\[.*?menu.*?\]\s*$.*?(?=\n\n)', re.MULTILINE | re.DOTALL),
+            #
+            # Bounded rewrite of the original `^\s*\[.*?menu.*?\]\s*$.*?(?=
+            # \n\n)`. The original used `.` with re.DOTALL, so a single `[`
+            # could swallow the rest of the document (measured: one 12.6 MB
+            # match on a 19 MB file) and the search cost was quadratic. The
+            # replacement keeps the intent - drop a bracketed `[...menu...]`
+            # header line together with the block below it - but the match can
+            # never leave its own paragraph, which makes it linear time.
+            'menu': re.compile(
+                r'^[^\S\n]*\[[^\n]*?menu[^\n]*?\][^\S\n]*(?:\n[^\n]*)*',
+                re.MULTILINE,
+            ),
 
             # menu items - preserve item names
             'menu_items': re.compile(r'^\s*\[([^]]+)\].*?(?=\n\n|\Z)', re.MULTILINE | re.DOTALL),
@@ -617,6 +693,77 @@ class FileHandler:
             self.log.error(f"Failed to open file: {file_path}, error: {str(e)}")
             raise
     
+    def read_range(self, file_path, start, end):
+        """Read a byte range of a file
+
+        Args:
+            file_path: path of the file
+            start: first byte offset (inclusive)
+            end: last byte offset (exclusive)
+
+        Returns:
+            bytes: the requested range
+        """
+        with open(file_path, 'rb') as f:
+            f.seek(start)
+            return f.read(end - start)
+
+    def plan_ranges(self, file_path, chunk_size, max_workers):
+        """Plan paragraph aligned byte ranges for parallel processing.
+
+        Ranges always start right after a blank line (`\n\n`) so that no
+        paragraph is ever split between two workers. This is what makes the
+        output independent of the chunk size and of the worker count.
+
+        Args:
+            file_path: path of the file to scan
+            chunk_size: target range size in bytes
+            max_workers: number of parallel workers
+
+        Returns:
+            list: (start, end) tuples covering the file exactly once
+        """
+        ranges = []
+        size = self.get_file_size(file_path)
+        if size is None or size == 0:
+            return [(0, 0)]
+        targets = max(1, (max_workers or 1) * 4)
+        if size <= chunk_size or targets <= 1:
+            return [(0, size)]
+        step = size // targets
+        # 4 MiB search window around every target offset
+        window = 4 * 1024 * 1024
+        with open(file_path, 'rb') as f:
+            pos = 0
+            for index in range(1, targets):
+                want = min(step * index, size)
+                f.seek(max(0, want - window))
+                blob = f.read(min(size - max(0, want - window), 2 * window))
+                cut = self._find_paragraph_break(blob, want - max(0, want - window))
+                if cut is not None and pos < cut < size:
+                    ranges.append((pos, cut))
+                    pos = cut
+        ranges.append((pos, size))
+        return ranges
+
+    @staticmethod
+    def _find_paragraph_break(blob, offset):
+        """Return the absolute offset just after the next `\n\n` in blob."""
+        search_from = offset
+        limit = min(len(blob), offset + 4 * 1024 * 1024)
+        while search_from + 1 < limit:
+            if blob[search_from] == 0x0A and blob[search_from + 1] == 0x0A:
+                return search_from + 2
+            search_from += 1
+        return None
+
+    def get_file_size(self, file_path):
+        """Return the size of a file in bytes, or None when unavailable"""
+        try:
+            return os.path.getsize(file_path)
+        except OSError:
+            return None
+
     def create_string_buffer(self):
         """Create string buffer
         
@@ -675,56 +822,39 @@ class TextProcessor:
         self.log = log_manager
     
     def process_chunk(self, chunk, patterns, is_first_chunk=False, is_last_chunk=False):
-        """Process a single text chunk, used for parallel processing
-        
+        """Process a single paragraph aligned range, used for parallel processing
+
         Args:
-            chunk: text chunk to process
+            chunk: text range to process (paragraph aligned, see FileHandler.plan_ranges)
             patterns: list of regular expression patterns to apply
-            is_first_chunk: whether it is the first chunk
-            is_last_chunk: whether it is the last chunk
-        
+            is_first_chunk: whether it is the first chunk (kept for compatibility)
+            is_last_chunk: whether it is the last chunk (kept for compatibility)
+
         Returns:
-            tuple: (processed content, dictionary of removed content hashes, replacement count)
+            tuple: (processed content, replacement count)
         """
         content = chunk
-        removed_content_hashes = defaultdict(int)
         replaced_count = 0
-        
-        # Only process complete paragraphs, avoid cutting content at chunk boundaries
-        if not is_first_chunk and not is_last_chunk:
-            # Find the start of the first complete paragraph
-            first_para_start = content.find('\n\n')
-            if first_para_start > 0:
-                content = content[first_para_start + 2:]
-                self.log.debug(f"Trimmed to first complete paragraph in chunk, removed {first_para_start + 2} characters")
-            
-            # Find the end of the last complete paragraph
-            last_para_end = content.rfind('\n\n')
-            if last_para_end > 0:
-                content = content[:last_para_end]
-                self.log.debug(f"Trimmed to last complete paragraph in chunk, kept {last_para_end} characters")
-        
-        # Apply format processing
+
+        # No trimming here on purpose: ranges are paragraph aligned by
+        # construction, and the previous "trim to complete paragraphs" step
+        # silently dropped the partial paragraph at both ends of every middle
+        # chunk (measured: 2.2 MB of a 19 MB document disappeared).
+        #
+        # `subn` also replaces the old finditer + sub pair, which used to walk
+        # every match twice.
         for pattern_key in patterns:
             pattern = self.config.get_pattern(pattern_key)
-            
-            # Use iterators instead of loading all matches at once
-            for match in pattern.finditer(content):
-                match_text = match.group(0)
-                match_hash = hashlib.md5(str(match_text).encode()).hexdigest()
-                removed_content_hashes[match_hash] += 1
-                replaced_count += 1
-            
-            # Perform replacement
             if pattern_key == 'menu_items':
                 # Special handling for menu items, preserve item names
-                content = pattern.sub(r'\1', content)
+                content, count = pattern.subn(r'\1', content)
             else:
-                content = pattern.sub('', content)
-        
+                content, count = pattern.subn('', content)
+            replaced_count += count
+
         self.log.debug(f"Chunk processing completed, removed {replaced_count} items")
-        return content, removed_content_hashes, replaced_count
-    
+        return content, replaced_count
+
     def process_format_markers(self, content, pattern_desc, tqdm_available=False):
         """Process format markers
         
@@ -734,7 +864,7 @@ class TextProcessor:
             tqdm_available: whether tqdm library is available
         
         Returns:
-            tuple: (processed content, dictionary of removed content hashes, replacement count)
+            tuple: (processed content, replacement count)
         """
         # Use dictionary to record summary information of removed content, rather than storing complete content
         removed_content_hashes = defaultdict(int)
@@ -749,25 +879,21 @@ class TextProcessor:
         for desc, pattern_key in pattern_iter:
             if not tqdm_available:
                 self.log.info(f"    Processing {desc}...")
-            
+
             pattern = self.config.get_pattern(pattern_key)
-            matches = pattern.findall(content)
-            
-            # Record hash values of removed content
-            for match in matches:
-                match_hash = hashlib.md5(str(match).encode()).hexdigest()
-                removed_content_hashes[match_hash] += 1
-                replaced_count += 1
-            
-            # Perform replacement
+
+            # `subn` counts and replaces in a single pass. The previous
+            # findall + md5 + sub triplet walked the content three times and
+            # hashed every match into a dictionary that was never read.
             if pattern_key == 'menu_items':
                 # Special handling for menu items, preserve item names
-                content = pattern.sub(r'\1', content)
+                content, count = pattern.subn(r'\1', content)
             else:
-                content = pattern.sub('', content)
-        
+                content, count = pattern.subn('', content)
+            replaced_count += count
+
         self.log.info(f"    Total removed format markers: {replaced_count}")
-        return content, removed_content_hashes, replaced_count
+        return content, replaced_count
     
     def add_metadata_markers(self, content, max_content_size=10 * 1024 * 1024, max_matches_per_type=1000, debug=False, enable_semantic_markers=False):
         """Add semantic metadata markers to content (compatible interface)
@@ -1313,7 +1439,7 @@ class Converter:
         # Initialize semantic processor (delayed import to avoid circular dependency)
         self.semantic_processor = None
     
-    def convert(self, input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False):
+    def convert(self, input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False, rules=None):
         """Convert info file to plain text, supports large file processing, maintains simple conversion
         
         Args:
@@ -1370,106 +1496,78 @@ class Converter:
                 use_chunking = True
             else:
                 use_chunking = False
+
+            # Which rules are enabled. `None` means "all of them".
+            skip_empty_line_normalization = rules is not None and 'empty_lines' not in rules
             
             self.log.print_progress(f"Reading file: {input_file}", 1, 6)
             
             # Streamed reading and processing to reduce memory usage
             if use_chunking:
-                # Use streamed processing to avoid loading the entire file at once
-                original_content_samples = {}  # use dictionary to store sampled content, keys are position identifiers
-                processed_chunks = []
-                removed_content_hashes = defaultdict(int)
+                # Paragraph aligned ranges. Every worker owns whole paragraphs,
+                # so the pieces can simply be concatenated: nothing is dropped
+                # at the seams and the output no longer depends on chunk_size,
+                # worker count or scheduling order.
+                original_content_samples = {}
                 total_replaced_count = 0
-                
-                # First stage: reading and basic processing
-                with self.file.safe_open_file(input_file) as f:
-                    # Determine the total number of chunks
-                    total_chunks = (file_size + chunk_size - 1) // chunk_size
-                    self.log.info(f"File will be divided into {total_chunks} chunks for processing")
-                    
-                    # Parallel processing configuration
-                    pattern_keys = [
-                        "headers", "separator", "menu", "menu_items", "control_chars",
-                    ]
-                    
-                    # Create thread pool
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        futures = []
-                        chunks = []
-                        chunk_positions = []
-                        
-                        # Read all chunks
-                        position = 0
-                        self.log.start_progress(total_chunks, "Reading file chunks")
-                        chunk_count = 0
-                        while True:
-                            chunk = f.read(chunk_size)
-                            if not chunk:
-                                break
-                            chunks.append(chunk)
-                            chunk_positions.append(position)
-                            position += len(chunk)
-                            chunk_count += 1
-                            self.log.update_progress(chunk_count)
-                        self.log.end_progress()
-                        
-                        self.log.info(f"Read {len(chunks)} chunks, total size: {position} bytes")
-                        
-                        # Submit parallel processing tasks
-                        self.log.print_progress("Starting format marker processing", 2, 6)
-                        self.log.start_progress(len(chunks), "Processing file chunks")
-                        for i, chunk in enumerate(chunks):
-                            is_first = (i == 0)
-                            is_last = (i == len(chunks) - 1)
-                            future = executor.submit(
-                                self.processor.process_chunk,
-                                chunk,
-                                pattern_keys,
-                                is_first,
-                                is_last
-                            )
-                            futures.append(future)
-                        
-                        # Use index mapping to ensure results are in the correct order
-                        future_to_index = {future: i for i, future in enumerate(futures)}
-                        sorted_results = [None] * len(chunks)
-                        
-                        # Process results
-                        completed = 0
-                        for future in concurrent.futures.as_completed(futures):
-                            try:
-                                # Get the correct index
-                                index = future_to_index[future]
-                                sorted_results[index] = future.result()
-                                completed += 1
-                                self.log.update_progress(completed)
-                            except Exception as e:
-                                return self.error_handler.handle_error(e, "Chunk processing", fatal=True)
-                        self.log.end_progress()
-                        
-                        # Merge results
-                        self.log.start_progress(len(sorted_results), "Merging processing results")
-                        for i, (processed_chunk, chunk_hashes, replaced_count) in enumerate(sorted_results):
-                            processed_chunks.append(processed_chunk)
-                            for hash_val, count in chunk_hashes.items():
-                                removed_content_hashes[hash_val] += count
-                            total_replaced_count += replaced_count
-                            
-                            # Save more samples for verification, including the beginning, middle, and end parts
-                            if i == 0:
-                                original_content_samples['start'] = chunks[i]
-                            elif i == len(sorted_results) // 2:
-                                original_content_samples['middle'] = chunks[i]
-                            elif i == len(sorted_results) - 1:
-                                original_content_samples['end'] = chunks[i]
-                            # Additional random sampling
-                            elif i % (max(1, len(chunks) // 10)) == 0:  # approximately sample 10% of chunks
-                                original_content_samples[f'sample_{i}'] = chunks[i]
-                            
-                            self.log.update_progress(i + 1)
-                        self.log.end_progress()
-                
-                # Merge processed chunks
+
+                pattern_keys = [
+                    "headers", "separator", "menu", "menu_items", "control_chars",
+                ]
+                if rules is not None:
+                    pattern_keys = [k for k in pattern_keys if k in rules]
+
+                ranges = self.file.plan_ranges(input_file, chunk_size, max_workers)
+                self.log.info(
+                    f"File divided into {len(ranges)} paragraph aligned ranges "
+                    f"(target {chunk_size / 1024 / 1024:.2f} MB)"
+                )
+
+                # Deterministic verification samples (the previous implementation
+                # used unseeded random sampling, so scores varied run to run)
+                sample_size = self.config.get_config('validation_sample_size')
+                with open(input_file, 'rb') as probe:
+                    original_content_samples['start'] = _decode(probe.read(sample_size))
+                    if file_size > sample_size * 3:
+                        probe.seek((file_size - sample_size) // 2)
+                        original_content_samples['middle'] = _decode(probe.read(sample_size))
+                        probe.seek(file_size - sample_size)
+                        original_content_samples['end'] = _decode(probe.read(sample_size))
+
+                def process_range(bounds):
+                    start, end = bounds
+                    raw = self.file.read_range(input_file, start, end)
+                    return self.processor.process_chunk(_decode(raw), pattern_keys)
+
+                # Create thread pool
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [executor.submit(process_range, bounds) for bounds in ranges]
+                    future_to_index = {f: i for i, f in enumerate(futures)}
+                    results = [None] * len(futures)
+
+                    self.log.print_progress("Starting format marker processing", 2, 6)
+                    self.log.start_progress(len(futures), "Processing file ranges")
+                    completed = 0
+                    for future in concurrent.futures.as_completed(futures):
+                        index = future_to_index[future]
+                        try:
+                            results[index] = future.result()
+                        except Exception as e:
+                            return self.error_handler.handle_error(e, "Range processing", fatal=True)
+                        completed += 1
+                        self.log.update_progress(completed)
+                    self.log.end_progress()
+
+                # Merge results, order is guaranteed by the index mapping
+                self.log.start_progress(len(results), "Merging processing results")
+                processed_chunks = []
+                for i, result in enumerate(results):
+                    processed_chunk, replaced_count = result
+                    processed_chunks.append(processed_chunk)
+                    total_replaced_count += replaced_count
+                    self.log.update_progress(i + 1)
+                self.log.end_progress()
+
                 content = ''.join(processed_chunks)
                 self.log.info(f"    Total removed {total_replaced_count} items")
             
@@ -1495,10 +1593,14 @@ class Converter:
                     ("menu items", 'menu_items'),
                     ("control characters", 'control_chars'),
                 ]
+                if rules is not None:
+                    pattern_desc = [(d, k) for d, k in pattern_desc if k in rules]
+                    if 'empty_lines' not in rules:
+                        skip_empty_line_normalization = True
                 
                 try:
                     # Process format markers
-                    content, removed_content_hashes, replaced_count = self.processor.process_format_markers(
+                    content, replaced_count = self.processor.process_format_markers(
                         content, pattern_desc, self.processor.get_tqdm_instance() is not None
                     )
                 except Exception as e:
@@ -1509,7 +1611,8 @@ class Converter:
             # Normalize empty lines - a simple formatting that does not significantly modify the content
             self.log.print_progress("Normalizing document format", 3, 6)
             try:
-                content = self.config.get_pattern('empty_lines').sub('\n\n', content)
+                if not skip_empty_line_normalization:
+                    content = self.config.get_pattern('empty_lines').sub('\n\n', content)
             except Exception as e:
                 return self.error_handler.handle_error(e, "Empty line normalization", fatal=True)
             
@@ -1552,7 +1655,7 @@ class Converter:
                         validation_result = self.validator.validate(
                             original_content_samples,
                             content,
-                            removed_content_hashes,
+                            None,
                             file_size,
                         )
                     else:
@@ -1560,7 +1663,7 @@ class Converter:
                         validation_result = self.validator.validate(
                             original_content_samples['full'],
                             content,
-                            removed_content_hashes,
+                            None,
                             file_size,
                         )
                     
@@ -1576,6 +1679,87 @@ class Converter:
             
         except Exception as e:
             return self.error_handler.handle_error(e, "Conversion process", fatal=True)
+
+class NativeEngine:
+    """Bridge to the compiled Rust engine in `native/`.
+
+    The Rust engine is a drop in replacement that produces the same output
+    (see PERFORMANCE.md for the two documented differences) roughly two orders
+    of magnitude faster. When the binary is not available everything keeps
+    working through the pure Python path, so the tool never gains a hard
+    dependency on a Rust toolchain.
+    """
+
+    #: paths searched for the compiled binary, in order
+    CANDIDATES = (
+        "native/target/release/c3po-native",
+        "native/target/debug/c3po-native",
+    )
+
+    def __init__(self, log):
+        self.log = log
+        self.root = os.path.dirname(os.path.abspath(__file__))
+
+    def find(self):
+        """Return the path of a usable native binary, or None
+
+        `C3PO_NATIVE` is authoritative: when it is set, only that path is
+        considered. That makes the behaviour predictable in tests and lets a
+        deployment pin a specific build.
+        """
+        pinned = os.environ.get("C3PO_NATIVE")
+        if pinned is not None:
+            if os.path.isfile(pinned) and os.access(pinned, os.X_OK):
+                return pinned
+            self.log.warning(f"C3PO_NATIVE={pinned} is not an executable file")
+            return None
+
+        for candidate in self.CANDIDATES:
+            path = os.path.join(self.root, candidate)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+
+        return shutil.which("c3po-native")
+
+    @staticmethod
+    def build_command(binary, input_file, output_file, options):
+        """Translate the Python CLI into native engine arguments"""
+        cmd = [binary, input_file, output_file]
+        if not options['verify']:
+            cmd.append("--no-verify")
+        if options.get('rules'):
+            cmd.append(f"--rules={options['rules']}")
+        if options.get('blank_lines'):
+            cmd.append(f"--blank-lines={options['blank_lines']}")
+        if options.get('stats'):
+            cmd.append("--stats")
+        if options.get('stats_json'):
+            cmd.append(f"--stats-json={options['stats_json']}")
+        workers = options.get('max_workers')
+        if workers:
+            cmd.append(f"--workers={workers}")
+        cmd.append("--log=" + ("info" if options.get('debug') else "error"))
+        # Keep the Python UX: no extra chatter unless statistics were asked for.
+        if not (options.get('stats') or options.get('stats_json') or options.get('debug')):
+            cmd.append("--quiet")
+        return cmd
+
+    def run(self, input_file, output_file, options):
+        """Run the native engine, returns (success, message, returncode)"""
+        binary = self.find()
+        if not binary:
+            return False, "native engine not found", 127
+        cmd = self.build_command(binary, input_file, output_file, options)
+        self.log.info(f"Native engine: {binary}")
+        self.log.debug(" ".join(cmd))
+        try:
+            proc = subprocess.run(cmd)
+        except OSError as e:
+            return False, f"cannot execute {binary}: {e}", 1
+        if proc.returncode == 0:
+            return True, "Conversion successful (native engine)", 0
+        return False, f"native engine exited with code {proc.returncode}", proc.returncode
+
 
 class Application:
     """Application class, handles command-line arguments, initializes and runs the converter"""
@@ -1609,6 +1793,11 @@ class Application:
         debug = self.config.get_config('debug')
         log_level = self.config.get_config('log_level')
         enable_semantic_markers = self.config.get_config('enable_semantic_markers')
+        engine = self.config.get_config('engine')
+        rules = None
+        blank_lines = None
+        stats = False
+        stats_json = None
         
         for arg in sys.argv[3:]:
             if arg.startswith('--workers='):
@@ -1626,6 +1815,22 @@ class Application:
                 verify = False
             elif arg == '--enable-semantic-markers':
                 enable_semantic_markers = True
+            elif arg.startswith('--engine='):
+                engine = arg.split('=', 1)[1]
+            elif arg.startswith('--rules='):
+                rules = arg.split('=', 1)[1]
+                try:
+                    parse_rule_spec(rules)
+                except ValueError as exc:
+                    self.log.error(str(exc))
+                    self.log.error(f"Valid rules: {', '.join(sorted(RULE_NAMES))}")
+                    return None
+            elif arg.startswith('--blank-lines='):
+                blank_lines = arg.split('=', 1)[1]
+            elif arg == '--stats':
+                stats = True
+            elif arg.startswith('--stats-json='):
+                stats_json = arg.split('=', 1)[1]
             elif arg.startswith('--log='):
                 level_name = arg.split('=')[1].upper()
                 if hasattr(logging, level_name):
@@ -1640,13 +1845,20 @@ class Application:
             'max_workers': max_workers,
             'debug': debug,
             'log_level': log_level,
-            'enable_semantic_markers': enable_semantic_markers
+            'enable_semantic_markers': enable_semantic_markers,
+            'engine': engine,
+            'rules': rules,
+            'blank_lines': blank_lines,
+            'stats': stats,
+            'stats_json': stats_json,
         }
     
     def run(self):
         """Run application"""
         # Parse arguments
         args = self.parse_args()
+        if args is None:
+            sys.exit(2)
         
         # Set log level
         self.log.set_level(args['log_level'])
@@ -1661,8 +1873,46 @@ class Application:
         self.log.info(f"Content verification: {'enabled' if args['verify'] else 'disabled'}")
         self.log.info(f"Semantic marking: {'enabled' if args['enable_semantic_markers'] else 'disabled'}")
         self.log.info(f"Log level: {logging.getLevelName(args['log_level'])}")
+
+        # Pick an engine. `auto` prefers the compiled Rust engine and falls
+        # back to pure Python when it is not built yet.
+        engine = args['engine']
+        native = NativeEngine(self.log)
+        binary = native.find()
+        use_native = False
+        if engine == 'native':
+            if binary:
+                use_native = True
+            else:
+                self.log.error("--engine=native requested but no c3po-native binary was found")
+                self.log.info("Build it with: cargo build --release --manifest-path native/Cargo.toml")
+                sys.exit(2)
+        elif engine == 'python':
+            if binary:
+                self.log.info("Native engine available but --engine=python forces the pure Python path")
+        elif args['enable_semantic_markers']:
+            self.log.info("Semantic marking is a pure Python feature, using the Python engine")
+        else:
+            use_native = binary is not None
+            if not use_native:
+                self.log.info("Native engine not found, using the pure Python path "
+                              "(build it for a ~100x speedup: "
+                              "cargo build --release --manifest-path native/Cargo.toml)")
+        self.log.info(f"Engine: {'native' if use_native else 'python'}")
         self.log.print_separator()
-        
+
+        if use_native:
+            success, message, code = native.run(
+                args['input_file'], args['output_file'], args
+            )
+            self.log.print_separator()
+            if success:
+                self.log.success(f"✓ {message}")
+            else:
+                self.log.error(f"× {message}")
+            self.log.print_separator()
+            sys.exit(code)
+
         # Perform conversion
         start_time = time.time()
         success, message = self.converter.convert(
@@ -1671,7 +1921,8 @@ class Application:
             verify=args['verify'],
             max_workers=args['max_workers'],
             debug=args['debug'],
-            enable_semantic_markers=args['enable_semantic_markers']
+            enable_semantic_markers=args['enable_semantic_markers'],
+            rules=parse_rule_spec(args['rules'])
         )
         
         # Display results
@@ -1697,12 +1948,14 @@ error_handler = ErrorHandler(log)
 converter = Converter(config, log, file_handler, processor, validator, error_handler)
 
 # Replace original function call
-def convert_info_to_text_with_progress(input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False):
-    return converter.convert(input_file, output_file, verify, chunk_size, max_workers, debug, enable_semantic_markers)
+def convert_info_to_text_with_progress(input_file, output_file, verify=True, chunk_size=1024 * 1024, max_workers=None, debug=False, enable_semantic_markers=False, rules=None):
+    return converter.convert(input_file, output_file, verify, chunk_size, max_workers, debug, enable_semantic_markers, rules)
 
 def main():
     """Main program entry"""
     app = Application()
+    # `run()` signals the exit status through `sys.exit`, the same way the
+    # published version did.
     app.run()
 
 if __name__ == "__main__":

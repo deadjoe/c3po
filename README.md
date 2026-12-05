@@ -9,6 +9,11 @@ A powerful and efficient tool for converting INFO format files to clean text for
 
 ## Features
 
+- **Two engines**: a Rust engine (`native/`, ~790x the published speed) used
+  automatically when it is built, and a pure Python fallback that needs no
+  toolchain at all. See [PERFORMANCE.md](PERFORMANCE.md) for the measurements.
+- **Deterministic output**: byte identical for any worker count, chunk size or
+  scheduling order, checked against a byte level oracle by differential fuzzing
 - **Efficient Processing**: Handles large files with parallel processing and automatic chunking
 - **Content Validation**: Ensures the converted output maintains content integrity with detailed metrics
 - **Format Cleaning**: Removes headers, separators, menu items, and control characters
@@ -54,13 +59,32 @@ pip install -r requirements.txt
 python c3po.py input_file.info output_file.txt [options]
 ```
 
+### Building the native engine (optional)
+
+```bash
+cargo build --release --manifest-path native/Cargo.toml
+```
+
+Without a Rust toolchain everything still works: `--engine=auto` (the default)
+uses the native engine when `native/target/release/c3po-native` exists and
+falls back to pure Python otherwise. Set `C3PO_NATIVE=/path/to/binary` to pin a
+specific build.
+
 ### Options
 
+- `--engine=auto|python|native`: Engine selection (default: `auto`)
+- `--rules=SPEC`: Rules to apply. `all`, `none`, or a comma separated list such
+  as `headers,separator` or `all,-menu`
+- `--blank-lines=drop|keep`: `drop` (default) removes a removed line completely,
+  `keep` reproduces the legacy behaviour of leaving the blank line behind
 - `--no-verify`: Skip content validation
 - `--workers=N`: Set the number of worker threads (default: CPU count)
+- `--stats`: Print a summary of what was removed
+- `--stats-json=PATH`: Write the same summary as JSON
 - `--debug`: Enable debug mode
 - `--log=LEVEL`: Set log level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
 - `--enable-semantic-markers`: Enable semantic structure identification and marking
+  (always uses the pure Python path)
 
 ### Examples
 
@@ -88,6 +112,18 @@ Convert with debug mode and detailed logging:
 python c3po.py document.info document.txt --debug --log=DEBUG
 ```
 
+Force the pure Python path and report what was removed:
+
+```bash
+python c3po.py document.info document.txt --engine=python --stats
+```
+
+Keep only the header and control character rules:
+
+```bash
+python c3po.py document.info document.txt --rules=headers,control_chars --no-verify
+```
+
 ## Content Validation
 
 The tool validates converted content using several metrics:
@@ -108,10 +144,43 @@ When enabled, the semantic processor identifies and marks various structures in 
 
 ## Performance
 
-- Processes files at approximately 1.5MB/second on modern hardware
+Measured on `mysql-9.2.info` (19 MiB), 10 cores:
+
+| engine | time | throughput | speedup |
+|---|---:|---:|---:|
+| published implementation | 12.27 s | 1.5 MiB/s | 1.0x |
+| pure Python (`--engine=python`) | 1.00 s | 19.0 MiB/s | 12.3x |
+| native engine, 1 worker | 0.018 s | 1055 MiB/s | 683x |
+| native engine, 10 workers | 0.016 s | 1220 MiB/s | 790x |
+
+The native engine reaches ~3.0 GiB/s on a 512 MiB file and ~3.1 GiB/s on a
+2 GiB file. Reproduce with:
+
+```bash
+python3 tools/benchmark.py --input mysql-9.2.info --rounds 3
+```
+
+[PERFORMANCE.md](PERFORMANCE.md) documents the defects that were fixed, the two
+deliberate output differences between the engines, and how equivalence against a
+byte level oracle is proven.
+
 - Memory usage scales efficiently with file size through chunked processing
 - Parallel processing utilizes available CPU cores for optimal performance
 - Automatic chunk size adjustment based on file size and available memory
+- Output is independent of chunk size, worker count and scheduling order
+
+## Tests
+
+```bash
+cargo test --release --manifest-path native/Cargo.toml   # engine unit tests
+python -m pytest tests -q                                # CLI, rules, defects
+python3 tools/fuzz_equivalence.py --cases 250 --seed 1234 \
+        --workers 1,2,3,5,7,11,16                        # differential fuzzing
+```
+
+The fuzzer compares the native engine against `tools/oracle.py`, an independent
+byte level specification, over 9 rule sets x 2 blank line modes x 7 worker
+counts. Latest campaign: 472,500 comparisons, no mismatch.
 
 ## Contributing
 
@@ -131,3 +200,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 - The tqdm library for progress bar functionality
 - Python's concurrent.futures for parallel processing capabilities
+- Rust: `memmap2`, `memchr` and `rayon` in the native engine

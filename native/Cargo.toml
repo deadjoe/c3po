@@ -1,0 +1,24 @@
+[package]
+name = "c3po-native"
+version = "1.0.0"
+edition = "2021"
+description = "Native high-performance engine for C3PO (INFO -> text conversion)"
+license = "MIT"
+
+[dependencies]
+memmap2 = "0.9"
+memchr = "2"
+rayon = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[[bin]]
+name = "c3po-native"
+path = "src/main.rs"
+
+[lib]
+name = "c3po_native"
+path = "src/lib.rs"
